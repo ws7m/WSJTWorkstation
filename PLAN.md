@@ -1,6 +1,6 @@
 # WSJTWorkstation: Analysis and Plan
 
-Status, 2026-12-31: stage 1 has two operator checks left ([results](#stage-1-results)); a first version of stage 2 runs.
+Status, 2026-12-31: stage 1 is complete ([results](#stage-1-results)); a first version of stage 2 runs; stage 3 is in progress.
 
 Based on reading the WSJT-X 3.0.2 source (commit `967c85a61`) and its bundled user guide, the FlexRadio API wiki, the mfsk-core project pages, and FCC Part 97. Paths such as `lib/ft8/foxgen.f90` refer to the WSJT-X repository.
 
@@ -144,6 +144,7 @@ Everything needed to operate is in one window. WSJT-X's separate waterfall windo
 - Connect directly over the network: commands on TCP 4992, audio as VITA-49 streams (`stream create type=dax_rx` / `type=dax_tx`).
 - **Confirmed on the radio (receive):** discovery is on UDP 4992. DAX audio is 24 kHz stereo 32-bit floating point, 128 sample pairs per packet, sent from the radio's UDP port 4993.
 - **Transmit settings belong to a session:** power and similar settings are only correct after joining the session of the program that owns the slice (`client bind`). Before that, the radio reports unrelated values.
+- **Our own changes are not reported back:** the radio tells every other program about a change, but not the one that made it. Record each accepted change ourselves.
 - **Transmit audio must be selected:** each program has its own DAX transmit stream, and the radio only uses the one selected with `stream set <id> tx=1`. A new stream starts unselected.
 - **Confirmed on the radio (transmit):** audio goes to UDP port 4991 in the same packet format.
 - **Fallback:** Flex's DAX virtual audio plus CAT.
@@ -212,13 +213,13 @@ Safety rules:
 | Log messages | Read correctly by WSJT-X's own UDP receiver on the same computer |
 | Live FT8 decoding from the Flex | Works: 115 decodes in two periods on 20 m |
 | Flex transmit | Works: keys, sends audio, makes power, unkeys (operator's test, 5 s, power set to 10 or less) |
-| MacLoggerDX over the network | **To do:** needs the operator, since it adds a test contact |
-| Running the Flex with no other program open | **To do:** `receive own-session` is written; needs AetherSDR closed |
+| MacLoggerDX over the network | Works by broadcast: the test contact was logged once |
+| Running the Flex with no other program open | Works: makes its own slice, receives with no packets lost, and removes the slice on closing |
 
 ## Stage 2 progress
 
-- **Working on the live radio:** main window, waterfall with callsign labels, FT8 decoding, following the slice frequency.
-- **Written, not yet used on the radio:** band changes from the app, FT4, running with no other radio program open, sending to PSK Reporter. Its packets match WSJT-X's byte for byte.
+- **Working on the live radio:** with or without another radio program open: main window, waterfall with callsign labels, FT8 decoding, following the slice frequency.
+- **Written, not yet used on the radio:** the band menu, FT4, sending to PSK Reporter. Its packets match WSJT-X's byte for byte.
 - PSK Reporter is off until switched on in Settings, because it publishes the station's callsign and location.
 
 ## Decisions (2026-12-31)

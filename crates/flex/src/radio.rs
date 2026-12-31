@@ -238,8 +238,14 @@ impl Radio {
     /// `client_id` is what an earlier call returned, or empty the first time; the
     /// radio uses it to remember our settings.
     pub fn start_own_session(&mut self, client_id: &str, freq_hz: u64) -> io::Result<String> {
-        self.command("client program Workstation")?;
         let reply = self.command(format!("client gui {client_id}").trim())?;
+        // Only a label for other programs to show, and some firmware refuses
+        // names it does not know.
+        if let Err(e) = self.command("client program Workstation")
+            && e.kind() != io::ErrorKind::Other
+        {
+            return Err(e);
+        }
         self.poll_for(Duration::from_millis(1000))?; // the radio may restore our slices
         let handle = u32::from_str_radix(self.state.handle.trim_start_matches("0x"), 16).ok();
         let ours = |s: &Slice| {
@@ -254,7 +260,11 @@ impl Radio {
                 .parse()
                 .map_err(|_| io::Error::other("the radio did not say which slice it made"))?,
         };
-        self.command(&format!("slice set {slice} dax=1"))?;
+        // The radio starts a new program on a default frequency in USB. Later it
+        // brings back our last one, which we keep.
+        let last = self.state.slices.get(&slice).map_or(0, Slice::freq_hz);
+        self.tune(slice, if client_id.is_empty() || last == 0 { freq_hz } else { last })?;
+        self.set_slice(slice, "dax", "1")?;
         self.command(&format!("filt {slice} 0 4000"))?;
         self.poll_for(Duration::from_millis(500))?;
         Ok(if reply.trim().is_empty() { client_id.to_string() } else { reply.trim().to_string() })
@@ -263,9 +273,16 @@ impl Radio {
     /// Move a slice to a dial frequency and switch it to DIGU.
     pub fn tune(&mut self, slice: u32, freq_hz: u64) -> io::Result<()> {
         self.command(&format!("slice tune {slice} {}", mhz(freq_hz)))?;
+        self.state.note_slice(slice, "RF_frequency", &mhz(freq_hz));
         if self.state.slices.get(&slice).is_some_and(|s| s.get("mode") != "DIGU") {
-            self.command(&format!("slice set {slice} mode=DIGU"))?;
+            self.set_slice(slice, "mode", "DIGU")?;
         }
+        Ok(())
+    }
+
+    fn set_slice(&mut self, slice: u32, key: &str, value: &str) -> io::Result<()> {
+        self.command(&format!("slice set {slice} {key}={value}"))?;
+        self.state.note_slice(slice, key, value);
         Ok(())
     }
 
@@ -308,6 +325,14 @@ impl Radio {
 }
 
 impl State {
+    /// Record a change we made. The radio reports changes to every program
+    /// except the one that asked for them.
+    fn note_slice(&mut self, slice: u32, key: &str, value: &str) {
+        if let Some(s) = self.slices.get_mut(&slice) {
+            s.0.insert(key.to_string(), value.to_string());
+        }
+    }
+
     fn update(&mut self, line: &str) {
         if let Some(h) = line.strip_prefix('H') {
             self.handle = h.to_string();
@@ -409,6 +434,18 @@ mod tests {
     fn lists_only_transmitter_meters() {
         let m = parse_transmit_meters("7.src=TX-#7.num=1#7.nam=FWDPWR#12.src=AMP#12.nam=FWD#");
         assert_eq!(m, HashMap::from([(7, "FWDPWR".to_string())]));
+    }
+
+    #[test]
+    fn remembers_our_own_changes() {
+        let mut s = State::default();
+        s.update("S1|slice 0 in_use=1 RF_frequency=14.100000 mode=USB");
+        s.note_slice(0, "RF_frequency", &mhz(7_047_500));
+        assert_eq!(s.slices[&0].freq_hz(), 7_047_500);
+        s.update("S1|slice 0 RF_frequency RF_frequency=14.076000");
+        assert_eq!(s.slices[&0].freq_hz(), 14_076_000);
+        s.note_slice(3, "mode", "DIGU"); // closed meanwhile
+        assert!(!s.slices.contains_key(&3));
     }
 
     #[test]
