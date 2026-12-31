@@ -531,8 +531,9 @@ impl App {
         });
         let mut resend = None;
         let height = ui.spacing().interact_size.y;
-        egui::ScrollArea::vertical().id_salt("log").auto_shrink(false).stick_to_bottom(true).show_rows(ui, height, self.log.len(), |ui, range| {
-            for q in &self.log[range] {
+        egui::ScrollArea::vertical().id_salt("log").auto_shrink(false).show_rows(ui, height, self.log.len(), |ui, range| {
+            // Newest at the top.
+            for q in self.log.iter().rev().skip(range.start).take(range.len()) {
                 ui.horizontal(|ui| {
                     let (date, time) = (q.start.date(), q.start.time());
                     let text = format!(
