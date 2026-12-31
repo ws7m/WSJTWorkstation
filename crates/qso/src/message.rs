@@ -1,5 +1,22 @@
 //! Understanding decoded messages, and filtering the list.
 
+/// What a message to another station says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Payload {
+    /// A first call, with or without a grid.
+    Call,
+    /// Signal report.
+    Report(i32),
+    /// "R" and a signal report.
+    RogerReport(i32),
+    Rrr,
+    Rr73,
+    Bye,
+    /// Anything else, such as free text or a contest exchange.
+    #[default]
+    Other,
+}
+
 /// The parts of a standard message such as "CQ POTA K1ABC FN42".
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Parsed {
@@ -11,6 +28,7 @@ pub struct Parsed {
     /// Station transmitting; empty if the message does not say.
     pub from: String,
     pub grid: String,
+    pub payload: Payload,
 }
 
 fn is_grid(w: &str) -> bool {
@@ -19,6 +37,11 @@ fn is_grid(w: &str) -> bool {
         && b[..2].iter().all(|c| (b'A'..=b'R').contains(c))
         && b[2..].iter().all(u8::is_ascii_digit)
         && w != "RR73"
+}
+
+/// A signal report such as "-07" or "+12".
+fn report(w: &str) -> Option<i32> {
+    (w.len() == 3 && w.starts_with(['+', '-'])).then(|| w.parse().ok())?
 }
 
 /// The callsign in a word, without the brackets that mark a decoded hash.
@@ -56,6 +79,19 @@ pub fn parse(message: &str) -> Parsed {
         if words.len() > 2 {
             p.grid = words.last().filter(|w| is_grid(w)).unwrap_or(&"").to_string();
         }
+        p.payload = match words[2..] {
+            [] => Payload::Call,
+            [w] if is_grid(w) => Payload::Call,
+            ["RRR"] => Payload::Rrr,
+            ["RR73"] => Payload::Rr73,
+            ["73"] => Payload::Bye,
+            [w] => match (w.strip_prefix('R'), report(w)) {
+                (_, Some(n)) => Payload::Report(n),
+                (Some(rest), _) => report(rest).map_or(Payload::Other, Payload::RogerReport),
+                _ => Payload::Other,
+            },
+            _ => Payload::Other,
+        };
     }
     p
 }
@@ -118,6 +154,25 @@ mod tests {
         check("W1AW/7 <...> 73", false, "", "W1AW/7", "", "");
         check("TNX BOB 73 GL", false, "", "", "", "");
         check("", false, "", "", "", "");
+    }
+
+    #[test]
+    fn reads_payloads() {
+        for (m, payload) in [
+            ("K1ABC W9XYZ EN37", Payload::Call),
+            ("<K1ABC> W1AW/5LA", Payload::Call),
+            ("K1ABC W9XYZ -07", Payload::Report(-7)),
+            ("K1ABC W9XYZ +12", Payload::Report(12)),
+            ("K1ABC W9XYZ R-07", Payload::RogerReport(-7)),
+            ("K1ABC W9XYZ RRR", Payload::Rrr),
+            ("K1ABC W9XYZ RR73", Payload::Rr73),
+            ("K1ABC W9XYZ 73", Payload::Bye),
+            ("K1ABC W9XYZ R EN37", Payload::Other),
+            ("K1ABC W9XYZ 599 123", Payload::Other),
+            ("CQ W9XYZ EN37", Payload::Other),
+        ] {
+            assert_eq!(parse(m).payload, payload, "{m}");
+        }
     }
 
     #[test]

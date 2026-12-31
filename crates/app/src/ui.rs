@@ -2,16 +2,16 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use modem::{Decode, Mode};
+use logging::Qso;
+use qso::{Filter, Heard, Parsed, Status, is_to, parse};
 
 use crate::bands::{BANDS, band_of, usual_freq};
-use crate::message::{Filter, Parsed, is_to, parse};
-use crate::receiver::{self, Command, Event, now_ms};
-use crate::settings::{Settings, valid_call, valid_grid};
+use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
+use crate::settings::{self, Settings, valid_call, valid_grid};
 use crate::spectrum::{BINS, MAX_HZ};
 
 /// Waterfall rows kept: about 40 seconds.
@@ -22,15 +22,25 @@ const RED: Color32 = Color32::from_rgb(255, 110, 100);
 const AMBER: Color32 = Color32::from_rgb(255, 190, 80);
 
 struct Line {
+    /// We sent this.
+    mine: bool,
     start_ms: u64,
     band: &'static str,
     decode: Decode,
     parsed: Parsed,
 }
 
+/// What was clicked in a list.
+enum Click {
+    Listen(u32),
+    /// Reply to the message with this position in `lines`.
+    Answer(usize),
+}
+
 pub struct App {
-    commands: Sender<Command>,
-    events: Receiver<Event>,
+    /// None only while closing.
+    background: Option<Background>,
+    log_file: PathBuf,
     settings: Settings,
     /// Copy being edited while the settings window is open.
     editing: Option<Settings>,
@@ -45,6 +55,15 @@ pub struct App {
     texture: Option<egui::TextureHandle>,
     rows_changed: bool,
     rx_hz: u32,
+    tx_hz: u32,
+    /// Call CQ in the first (even) periods.
+    cq_first: bool,
+    qso: Status,
+    sending: Option<String>,
+    power: Option<u32>,
+    watts: f32,
+    swr: f32,
+    log: Vec<Qso>,
     dial_hz: u64,
     radio_mode: String,
     link: Result<String, String>,
@@ -59,10 +78,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext, screenshot: Option<(f32, PathBuf)>) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let settings = Settings::load();
-        let (commands, events) = receiver::start(cc.egui_ctx.clone(), settings.clone());
-        App {
-            commands,
-            events,
+        let log_file = settings::folder().unwrap_or_default().join("log.adi");
+        let controls = Controls { settings: settings.clone(), rx_hz: 1500, tx_hz: 1500 };
+        let background = receiver::start(cc.egui_ctx.clone(), controls, log_file.clone(), None);
+        let app = App {
+            background: Some(background),
+            log_file,
             settings,
             editing: None,
             filter: Filter::default(),
@@ -74,6 +95,14 @@ impl App {
             texture: None,
             rows_changed: false,
             rx_hz: 1500,
+            tx_hz: 1500,
+            cq_first: true,
+            qso: Status::default(),
+            sending: None,
+            power: None,
+            watts: 0.0,
+            swr: 1.0,
+            log: Vec::new(),
             dial_hz: 0,
             radio_mode: String::new(),
             link: Err("connecting".into()),
@@ -81,15 +110,29 @@ impl App {
             time_offset: None,
             screenshot,
             opened: Instant::now(),
+        };
+        app.configure();
+        app
+    }
+
+    fn send(&self, c: Command) {
+        if let Some(b) = &self.background {
+            b.send(c);
         }
     }
 
-    fn configure(&mut self) {
-        let _ = self.commands.send(Command::Configure(self.settings.clone(), self.rx_hz));
+    fn configure(&self) {
+        self.send(Command::Configure(Controls { settings: self.settings.clone(), rx_hz: self.rx_hz, tx_hz: self.tx_hz }));
     }
 
     fn set_rx(&mut self, hz: u32) {
         self.rx_hz = hz.clamp(200, MAX_HZ as u32);
+        self.configure();
+    }
+
+    fn set_tx(&mut self, hz: u32) {
+        // A transmission in progress keeps its frequency.
+        self.tx_hz = hz.clamp(200, MAX_HZ as u32 - 200);
         self.configure();
     }
 
@@ -104,10 +147,45 @@ impl App {
     }
 
     fn read_events(&mut self) {
-        while let Ok(event) = self.events.try_recv() {
+        let events: Vec<Event> = self.background.iter().flat_map(|b| b.events.try_iter()).collect();
+        for event in events {
             match event {
                 Event::Connected { radio } => self.link = Ok(radio),
-                Event::Disconnected { why } => self.link = Err(why),
+                Event::Disconnected { why } => {
+                    self.link = Err(why);
+                    self.power = None;
+                }
+                Event::Qso(status) => self.qso = status,
+                Event::Sending(text) => {
+                    (self.watts, self.swr) = (0.0, 1.0);
+                    if let Some(message) = &text {
+                        let period = u64::from(self.settings.mode.period_ms());
+                        let start_ms = now_ms() / period * period;
+                        let s = start_ms / 1000 % 86_400;
+                        let decode = Decode {
+                            utc: (s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60) as u32,
+                            snr_db: 0,
+                            dt_s: 0.0,
+                            freq_hz: self.tx_hz,
+                            message: message.clone(),
+                            low_confidence: false,
+                            ap: None,
+                        };
+                        let band = band_of(self.dial_hz).unwrap_or("");
+                        self.lines.push_back(Line { mine: true, start_ms, band, decode, parsed: Parsed::default() });
+                    }
+                    self.sending = text;
+                }
+                Event::Power(p) => self.power = Some(p),
+                Event::Meters { watts, swr } => (self.watts, self.swr) = (watts, swr),
+                Event::Log(mut new) => {
+                    if let [q] = &new[..] {
+                        let to = &self.settings.log_address;
+                        let sent = if to.is_empty() { "not sent to a logging program".into() } else { format!("sent to {to}") };
+                        self.notify(format!("Logged {}, {sent}", q.call));
+                    }
+                    self.log.append(&mut new);
+                }
                 Event::Dial { hz, radio_mode } => (self.dial_hz, self.radio_mode) = (hz, radio_mode),
                 Event::Row(row) => {
                     let period = now_ms() / u64::from(self.settings.mode.period_ms());
@@ -125,14 +203,14 @@ impl App {
                     let band = band_of(dial_hz).unwrap_or("");
                     for decode in list {
                         let parsed = parse(&decode.message);
-                        self.lines.push_back(Line { start_ms, band, decode, parsed });
+                        self.lines.push_back(Line { mine: false, start_ms, band, decode, parsed });
                     }
                     while self.lines.len() > MAX_LINES {
                         self.lines.pop_front();
                     }
                     if last_pass && mode == self.settings.mode {
                         let mut dt: Vec<f32> =
-                            self.lines.iter().rev().take_while(|l| l.start_ms == start_ms).map(|l| l.decode.dt_s).collect();
+                            self.lines.iter().rev().take(300).filter(|l| l.start_ms == start_ms && !l.mine).map(|l| l.decode.dt_s).collect();
                         dt.sort_by(f32::total_cmp);
                         // A few signals say more about their clocks than ours.
                         self.time_offset = (dt.len() >= 5).then(|| dt[dt.len() / 2]);
@@ -181,7 +259,7 @@ impl App {
                 }
             }
             if let Some(hz) = chosen {
-                let _ = self.commands.send(Command::Tune(hz));
+                self.send(Command::Tune(hz));
             }
             ui.separator();
             let now = now_ms();
@@ -259,10 +337,10 @@ impl App {
             }
         }
         // Callsigns from the latest period, where there is room.
-        let latest = self.lines.back().map_or(0, |l| l.start_ms);
+        let latest = self.lines.iter().rev().find(|l| !l.mine).map_or(0, |l| l.start_ms);
         if now_ms().saturating_sub(latest) < 3 * u64::from(self.settings.mode.period_ms()) {
             let mut new: Vec<&Line> =
-                self.lines.iter().rev().take_while(|l| l.start_ms == latest).filter(|l| !l.parsed.from.is_empty()).collect();
+                self.lines.iter().rev().take(300).filter(|l| l.start_ms == latest && !l.parsed.from.is_empty()).collect();
             new.sort_by_key(|l| (l.decode.freq_hz, !l.parsed.cq));
             let mut free = [f32::MIN; 2];
             for l in new {
@@ -280,19 +358,25 @@ impl App {
                 }
             }
         }
-        // Receive marker, as wide as the signal.
+        // Markers as wide as a signal: receive below the scale, transmit above it.
         let tones = if self.settings.mode == Mode::Ft4 { 4.0 } else { 8.0 };
         let width = (tones * self.settings.mode.tone_spacing_hz()) as f32;
         let marker = Rect::from_x_y_ranges(x_of(self.rx_hz as f32)..=x_of(self.rx_hz as f32 + width), picture.top() - 4.0..=picture.top());
         painter.rect_filled(marker, 0.0, GREEN);
         painter.vline(x_of(self.rx_hz as f32), picture.y_range(), Stroke::new(1.0_f32, GREEN.gamma_multiply(0.6)));
+        let tx = self.tx_hz as f32;
+        painter.rect_filled(Rect::from_x_y_ranges(x_of(tx)..=x_of(tx + width), rect.top()..=rect.top() + 4.0), 0.0, RED);
+        painter.vline(x_of(tx), picture.y_range(), Stroke::new(1.0_f32, RED.gamma_multiply(0.6)));
 
         let hz_at = |p: Pos2| ((p.x - rect.left()) / rect.width() * MAX_HZ).max(0.0) as u32;
         if let Some(p) = response.interact_pointer_pos().filter(|_| response.clicked()) {
             self.set_rx(hz_at(p));
         }
+        if let Some(p) = response.interact_pointer_pos().filter(|_| response.secondary_clicked()) {
+            self.set_tx(hz_at(p));
+        }
         if let Some(p) = response.hover_pos() {
-            response.on_hover_text_at_pointer(format!("{} Hz. Click to receive here.", hz_at(p)));
+            response.on_hover_text_at_pointer(format!("{} Hz. Click to receive here, right-click to transmit here.", hz_at(p)));
         }
     }
 
@@ -310,12 +394,11 @@ impl App {
         let shown: Vec<usize> = (0..self.lines.len())
             .filter(|i| {
                 let l = &self.lines[*i];
-                self.filter.shows(&l.decode.message, &l.parsed, my_call)
+                !l.mine && self.filter.shows(&l.decode.message, &l.parsed, my_call)
             })
             .collect();
-        if let Some(hz) = self.list(ui, "band", &shown) {
-            self.set_rx(hz);
-        }
+        let click = self.list(ui, "band", &shown);
+        self.clicked(click);
     }
 
     fn my_activity(&mut self, ui: &mut egui::Ui) {
@@ -326,19 +409,154 @@ impl App {
                 self.set_rx(hz);
             }
         });
+        if !self.qso.waiting.is_empty() {
+            ui.colored_label(AMBER, format!("Waiting to be worked: {}", self.qso.waiting.join(", ")));
+        }
         let shown: Vec<usize> = (0..self.lines.len())
             .filter(|i| {
                 let l = &self.lines[*i];
-                l.decode.freq_hz.abs_diff(self.rx_hz) <= 10 || is_to(&l.parsed, &self.settings.call)
+                l.mine || l.decode.freq_hz.abs_diff(self.rx_hz) <= 10 || is_to(&l.parsed, &self.settings.call)
             })
             .collect();
-        if let Some(hz) = self.list(ui, "mine", &shown) {
-            self.set_rx(hz);
+        let click = self.list(ui, "mine", &shown);
+        self.clicked(click);
+    }
+
+    fn clicked(&mut self, click: Option<Click>) {
+        match click {
+            None => {}
+            Some(Click::Listen(hz)) => self.set_rx(hz),
+            Some(Click::Answer(i)) => {
+                let l = &self.lines[i];
+                let d = &l.decode;
+                let heard = Heard {
+                    message: d.message.clone(),
+                    snr_db: d.snr_db,
+                    freq_hz: d.freq_hz,
+                    doubtful: d.low_confidence,
+                };
+                let (start_ms, hz, same_band) = (l.start_ms, d.freq_hz, l.band == band_of(self.dial_hz).unwrap_or(""));
+                if !same_band {
+                    return self.notify("That was heard on another band".into());
+                }
+                self.set_rx(hz);
+                self.send(Command::Answer { start_ms, heard });
+            }
         }
     }
 
-    /// Show decodes, newest at the bottom. Returns the frequency of a clicked one.
-    fn list(&self, ui: &mut egui::Ui, id: &str, shown: &[usize]) -> Option<u32> {
+    /// Everything about transmitting, always in the same place.
+    fn transmit_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let stop = egui::Button::new(RichText::new("STOP TX").strong().color(Color32::WHITE)).fill(Color32::from_rgb(170, 30, 30));
+            if ui.add_sized([90.0, 28.0], stop).on_hover_text("Stop at once. Esc does the same.").clicked() {
+                self.send(Command::Stop);
+            }
+            let ready = self.link.is_ok() && valid_call(&self.settings.call) && valid_grid(&self.settings.grid);
+            ui.add_enabled_ui(ready, |ui| {
+                if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX").clicked() {
+                    self.send(Command::CallCq { first: self.cq_first });
+                }
+                let can_resume = !self.qso.enabled && !self.qso.next.is_empty();
+                if ui.add_enabled(can_resume, egui::Button::new("Resume")).on_hover_text("Go on with this contact").clicked() {
+                    self.send(Command::Resume);
+                }
+            });
+            if ui.add_enabled(!self.qso.call.is_empty(), egui::Button::new("Log now")).clicked() {
+                self.send(Command::LogNow);
+            }
+            ui.separator();
+            let (color, text) = if let Some(t) = &self.sending {
+                (RED, format!("SENDING  {t}"))
+            } else if self.qso.enabled {
+                (AMBER, format!("Next: {}  ({} period)", self.qso.next, if self.qso.first { "even" } else { "odd" }))
+            } else if !ready {
+                (Color32::GRAY, "To transmit, enter your callsign and grid in Settings".into())
+            } else if !self.qso.next.is_empty() {
+                (Color32::GRAY, format!("Transmit off. Paused at: {}", self.qso.next))
+            } else {
+                (Color32::GRAY, "Transmit off. Double-click a station to call it".into())
+            };
+            ui.label(RichText::new(text).monospace().size(15.0).color(color));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Transmit at");
+            let mut hz = self.tx_hz;
+            if ui.add(egui::DragValue::new(&mut hz).range(200..=MAX_HZ as u32 - 200).suffix(" Hz")).changed() {
+                self.set_tx(hz);
+            }
+            if ui.button("Same as receive").clicked() {
+                self.set_tx(self.rx_hz);
+            }
+            ui.separator();
+            ui.label("CQ in");
+            ui.selectable_value(&mut self.cq_first, true, "even");
+            ui.selectable_value(&mut self.cq_first, false, "odd");
+            ui.label("periods");
+            ui.separator();
+            ui.label("Power");
+            if let Some(mut p) = self.power {
+                let r = ui.add(egui::Slider::new(&mut p, 0..=100));
+                self.power = Some(p);
+                // Set it once the choice is made, not all along the way.
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    self.settings.power = p;
+                    self.send(Command::Power(p));
+                }
+            } else {
+                ui.weak("unknown");
+            }
+            ui.separator();
+            if self.sending.is_some() {
+                ui.label(RichText::new(format!("{:5.1} W", self.watts)).monospace());
+                let color = if self.swr > 2.0 { RED } else { GREEN };
+                ui.label(RichText::new(format!("SWR {:.1}", self.swr)).monospace().color(color));
+            } else {
+                ui.weak("Not transmitting");
+            }
+        });
+    }
+
+    fn log_list(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Log");
+            if self.settings.log_address.is_empty() {
+                ui.colored_label(RED, "Contacts are NOT sent to a logging program");
+                if ui.small_button("Set its address").clicked() {
+                    self.editing = Some(self.settings.clone());
+                }
+            } else {
+                ui.weak(format!("Sending to {}", self.settings.log_address));
+            }
+        });
+        let mut resend = None;
+        let height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().id_salt("log").auto_shrink(false).stick_to_bottom(true).show_rows(ui, height, self.log.len(), |ui, range| {
+            for q in &self.log[range] {
+                ui.horizontal(|ui| {
+                    let (date, time) = (q.start.date(), q.start.time());
+                    let text = format!(
+                        "{}-{} {}:{} {:<10} {:<4} {:<4} {:<4} {:>3} {:>3}",
+                        &date[4..6], &date[6..], &time[..2], &time[2..4], q.call, q.grid, q.band, q.mode, q.report_sent, q.report_received
+                    );
+                    ui.label(RichText::new(text).monospace());
+                    if ui.small_button("Resend").on_hover_text("Send this contact to the logging program again").clicked() {
+                        resend = Some(q.clone());
+                    }
+                });
+            }
+        });
+        if let Some(q) = resend {
+            if self.settings.log_address.is_empty() {
+                self.notify("Enter the logging program's address in Settings first".into());
+            } else {
+                self.send(Command::Resend(Box::new(q)));
+            }
+        }
+    }
+
+    /// Show decodes, newest at the bottom.
+    fn list(&self, ui: &mut egui::Ui, id: &str, shown: &[usize]) -> Option<Click> {
         let mut clicked = None;
         ui.label(RichText::new("UTC      dB   DT   Hz  Message").monospace().weak());
         let height = ui.text_style_height(&egui::TextStyle::Monospace);
@@ -346,7 +564,9 @@ impl App {
             for i in range {
                 let l = &self.lines[shown[i]];
                 let d = &l.decode;
-                let color = if is_to(&l.parsed, &self.settings.call) {
+                let color = if l.mine {
+                    AMBER
+                } else if is_to(&l.parsed, &self.settings.call) {
                     RED
                 } else if l.parsed.cq {
                     GREEN
@@ -354,15 +574,25 @@ impl App {
                     Color32::from_gray(205)
                 };
                 let doubt = if d.low_confidence { " ?" } else { "" };
-                let text = format!("{:06} {:>4} {:>4.1} {:>4}  {}{doubt}", d.utc, d.snr_db, d.dt_s, d.freq_hz, d.message);
+                let text = if l.mine {
+                    format!("{:06}   Tx      {:>4}  {}", d.utc, d.freq_hz, d.message)
+                } else {
+                    format!("{:06} {:>4} {:>4.1} {:>4}  {}{doubt}", d.utc, d.snr_db, d.dt_s, d.freq_hz, d.message)
+                };
                 let label = egui::Label::new(RichText::new(text).monospace().color(color)).selectable(false).truncate().sense(Sense::click());
                 let r = ui.add(label);
                 // A line above the first message of each period.
                 if i > 0 && self.lines[shown[i - 1]].start_ms != l.start_ms {
                     ui.painter().hline(ui.max_rect().x_range(), r.rect.top() - 1.0, Stroke::new(1.0_f32, Color32::from_gray(70)));
                 }
-                if r.on_hover_text(format!("{}. Click to receive at {} Hz.", l.band, d.freq_hz)).clicked() {
-                    clicked = Some(d.freq_hz);
+                if l.mine {
+                    continue;
+                }
+                let r = r.on_hover_text(format!("{}. Click to receive at {} Hz. Double-click to CALL this station.", l.band, d.freq_hz));
+                if r.double_clicked() {
+                    clicked = Some(Click::Answer(shown[i]));
+                } else if r.clicked() {
+                    clicked = Some(Click::Listen(d.freq_hz));
                 }
             }
         });
@@ -387,6 +617,15 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut s.antenna).hint_text("Optional, for PSK Reporter"));
                 ui.end_row();
             });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Send contacts to a logging program at");
+                ui.add(egui::TextEdit::singleline(&mut s.log_address).hint_text("Blank for none").desired_width(130.0));
+            });
+            ui.label(RichText::new("The other computer's address, or your network's broadcast address, such as 192.168.1.255.").weak());
+            ui.label(RichText::new(format!("Every contact is also saved in {}", self.log_file.display())).weak());
+            ui.separator();
+            s.log_address = s.log_address.trim().to_string();
             ui.checkbox(&mut s.psk_reporter, "Report stations I hear to PSK Reporter");
             ui.label(RichText::new("This publishes your callsign, grid, antenna and the stations you hear on pskreporter.info.").weak());
             s.call = s.call.trim().to_uppercase();
@@ -398,6 +637,11 @@ impl App {
                 Some("Check the grid. Example: FN42 or FN42ab.")
             } else if !s.radio_ip.is_empty() && s.radio_ip.parse::<std::net::IpAddr>().is_err() {
                 Some("Check the radio address. Example: 192.168.1.50.")
+            } else if !s.log_address.is_empty()
+                && s.log_address.parse::<std::net::IpAddr>().is_err()
+                && s.log_address.parse::<std::net::SocketAddr>().is_err()
+            {
+                Some("Check the logging program's address. Example: 192.168.1.255.")
             } else if s.psk_reporter && (s.call.is_empty() || s.grid.is_empty()) {
                 Some("PSK Reporter needs your callsign and grid.")
             } else {
@@ -413,6 +657,7 @@ impl App {
             s.mode = self.settings.mode;
             s.flex_client_id = self.settings.flex_client_id.clone();
             s.waterfall_height = self.settings.waterfall_height;
+            s.power = self.settings.power;
             self.settings = s;
             self.save();
             self.configure();
@@ -445,11 +690,14 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.read_events();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.send(Command::Stop);
+        }
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
             self.top_bar(ui);
             // Always present, so the lists do not jump when a message appears.
-            let (color, text) = self.warning().unwrap_or((Color32::GRAY, "Receive only".into()));
+            let (color, text) = self.warning().unwrap_or((Color32::GRAY, "Receiving".into()));
             ui.colored_label(color, text);
         });
         let waterfall = egui::TopBottomPanel::top("waterfall")
@@ -459,7 +707,15 @@ impl eframe::App for App {
             .frame(egui::Frame::none().inner_margin(egui::Margin { bottom: 4.0, ..Default::default() }))
             .show(ctx, |ui| self.waterfall(ui));
         self.settings.waterfall_height = waterfall.response.rect.height();
-        egui::SidePanel::right("mine").default_width(ctx.screen_rect().width() * 0.45).width_range(260.0..=900.0).show(ctx, |ui| self.my_activity(ui));
+        egui::TopBottomPanel::bottom("transmit").show(ctx, |ui| {
+            ui.add_space(4.0);
+            self.transmit_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::SidePanel::right("mine").default_width(ctx.screen_rect().width() * 0.48).width_range(260.0..=900.0).show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("log").resizable(true).default_height(150.0).show_inside(ui, |ui| self.log_list(ui));
+            egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| self.my_activity(ui));
+        });
         egui::CentralPanel::default().show(ctx, |ui| self.band_activity(ui));
         self.settings_window(ctx);
         self.take_screenshot(ctx);
@@ -468,7 +724,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.save();
-        let _ = std::fs::remove_dir_all(receiver::work_folder());
+        self.background = None; // waits until the radio is no longer transmitting
+        let _ = std::fs::remove_dir_all(receiver::work_folder(&self.log_file));
     }
 }
 

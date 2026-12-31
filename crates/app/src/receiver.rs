@@ -1,26 +1,56 @@
-//! Background work: the radio connection, audio, decoding and spotting.
+//! Background work: the radio connection, audio, decoding, transmitting,
+//! logging and spotting. Everything that must happen on time is here, because
+//! the screen may stop updating while its window is hidden.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io, thread};
 
-use flex::{FRAMES_PER_PACKET, Halver, Radio, parse_audio};
-use logging::{PskReporter, Reporter, Spot};
+use flex::{AudioSocket, DAX_RATE, FRAMES_PER_PACKET, Halver, Radio, parse_audio, parse_meters};
+use logging::{Broadcaster, Logbook, PORT, PskReporter, Qso, Reporter, Spot, Utc};
 use modem::{Decode, DecodeRequest, Helper, Mode};
+use qso::{Engine, Finished, Heard, Status};
 
-use crate::message;
+use crate::bands::band_of;
+
 use crate::period::{Job, Periods};
 use crate::settings::{Settings, valid_call, valid_grid};
 use crate::spectrum::Spectrum;
+use crate::transmit::{self, Sending};
+
+/// Stop if SWR stays above this.
+const MAX_SWR: f32 = 3.0;
+/// How long to wait for the decoder's last pass before transmitting.
+const DECODE_WAIT_MS: u64 = 900;
+
+/// Choices made on the screen.
+#[derive(Clone, Debug)]
+pub struct Controls {
+    pub settings: Settings,
+    /// Audio frequencies in Hz.
+    pub rx_hz: u32,
+    pub tx_hz: u32,
+}
 
 /// What the screen asks for.
 pub enum Command {
-    /// New settings, or receive frequency in Hz of audio.
-    Configure(Settings, u32),
+    Configure(Controls),
     /// Move the radio to this dial frequency.
     Tune(u64),
+    /// Set transmit power, 0 to 100.
+    Power(u32),
+    /// Call CQ in the first (even) or second (odd) periods.
+    CallCq { first: bool },
+    /// Reply to a decoded message from the period starting at `start_ms`.
+    Answer { start_ms: u64, heard: Heard },
+    /// Go on with the current contact.
+    Resume,
+    Stop,
+    LogNow,
+    /// Send a logged contact to the logging program again.
+    Resend(Box<Qso>),
 }
 
 /// What the screen is told.
@@ -35,6 +65,29 @@ pub enum Event {
     FlexClient(String),
     Problem(String),
     Spotted(usize),
+    Qso(Status),
+    /// A transmission started, or ended if None.
+    Sending(Option<String>),
+    /// Transmit power setting of the radio.
+    Power(u32),
+    Meters { watts: f32, swr: f32 },
+    /// Contacts in the log, oldest first.
+    Log(Vec<Qso>),
+}
+
+/// What the radio's packets hold.
+enum Packet {
+    Audio(u64, Vec<f32>),
+    Meters(Vec<(u16, f32)>),
+    Other,
+}
+
+/// Decoded messages for the QSO engine.
+struct Decoded {
+    start_ms: u64,
+    mode: Mode,
+    last_pass: bool,
+    list: Vec<Heard>,
 }
 
 /// Sends events and wakes the screen.
@@ -50,74 +103,311 @@ impl Out {
 
 struct DecodeJob {
     job: Job,
-    settings: Settings,
-    rx_hz: u32,
+    controls: Controls,
+    his_call: String,
+    progress: u8,
 }
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-pub fn start(ctx: eframe::egui::Context, settings: Settings) -> (Sender<Command>, Receiver<Event>) {
-    let (command_tx, command_rx) = mpsc::channel();
-    let (event_tx, event_rx) = mpsc::channel();
-    let (job_tx, job_rx) = mpsc::channel();
+/// Handle to the background work.
+pub struct Background {
+    commands: Option<Sender<Command>>,
+    pub events: Receiver<Event>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Background {
+    pub fn send(&self, c: Command) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(c); // fails only while closing
+        }
+    }
+}
+
+impl Drop for Background {
+    /// Wait for the radio thread, which unkeys the radio before it ends.
+    fn drop(&mut self) {
+        self.commands = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// `simulated` gives the command address and audio port of a simulated radio.
+pub fn start(
+    ctx: eframe::egui::Context,
+    controls: Controls,
+    log_file: PathBuf,
+    simulated: Option<(SocketAddr, u16)>,
+) -> Background {
+    let (command_tx, commands) = mpsc::channel();
+    let (event_tx, events) = mpsc::channel();
+    let (jobs, job_rx) = mpsc::channel();
+    let (decoded_tx, decoded) = mpsc::channel();
     let out = Out(event_tx, ctx);
     let decode_out = out.clone();
-    thread::spawn(move || decode_jobs(&job_rx, &decode_out));
-    thread::spawn(move || {
-        let mut link = Link { commands: command_rx, jobs: job_tx, out, settings, rx_hz: 1500, tune: None };
+    let work = work_folder(&log_file);
+    let encoder_work = work.join("encoder");
+    thread::spawn(move || decode_jobs(&job_rx, &decode_out, &decoded_tx, &work));
+    let thread = thread::spawn(move || {
+        let logbook = Logbook::new(log_file);
+        match logbook.recent(50) {
+            Ok(list) => out.send(Event::Log(list)),
+            Err(e) => out.send(Event::Problem(format!("Cannot read the log file: {e}"))),
+        }
+        let mut link = Link {
+            commands,
+            jobs,
+            decoded,
+            engine: Engine::new(u64::from(controls.settings.mode.period_ms())),
+            out,
+            controls,
+            tune: None,
+            power: None,
+            logbook,
+            udp: None,
+            udp_address: String::new(),
+            heartbeat: Instant::now(),
+            simulated,
+            shown: Status::default(),
+            encoder: None,
+            encoder_work,
+            tx_stream: None,
+            sending: None,
+            considered: 0,
+            final_pass: 0,
+            watts: 0.0,
+            swr: 1.0,
+            high_swr: None,
+            left_keyed: false,
+            dial_hz: 0,
+        };
         // Returns Ok only when the screen has closed.
         while let Err(e) = link.run() {
+            link.engine.stop();
+            link.show_status();
             link.out.send(Event::Disconnected { why: e.to_string() });
             let retry = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < retry {
+            // Get back quickly if we may have left the radio transmitting.
+            while Instant::now() < retry && !link.left_keyed {
                 if link.read_commands().is_none() {
                     return;
                 }
-                link.tune = None; // do not act on old clicks after reconnecting
+                // Do not act on old clicks after reconnecting.
+                (link.tune, link.power) = (None, None);
+                link.engine.stop();
                 thread::sleep(Duration::from_millis(100));
             }
         }
     });
-    (command_tx, event_rx)
+    Background { commands: Some(command_tx), events, thread: Some(thread) }
 }
 
 struct Link {
     commands: Receiver<Command>,
     jobs: Sender<DecodeJob>,
+    decoded: Receiver<Decoded>,
     out: Out,
-    settings: Settings,
-    rx_hz: u32,
+    controls: Controls,
     tune: Option<u64>,
+    power: Option<u32>,
+    engine: Engine,
+    logbook: Logbook,
+    udp: Option<Broadcaster>,
+    udp_address: String,
+    heartbeat: Instant,
+    simulated: Option<(SocketAddr, u16)>,
+    /// Last status sent to the screen.
+    shown: Status,
+    encoder: Option<Helper>,
+    encoder_work: PathBuf,
+    tx_stream: Option<u32>,
+    sending: Option<Sending>,
+    /// Period for which we have already decided what to send.
+    considered: u64,
+    /// Latest period whose decoding is complete.
+    final_pass: u64,
+    watts: f32,
+    swr: f32,
+    high_swr: Option<Instant>,
+    /// The connection was lost while transmitting.
+    left_keyed: bool,
+    dial_hz: u64,
 }
 
 impl Link {
+    fn mode(&self) -> Mode {
+        self.controls.settings.mode
+    }
+
+    fn period_ms(&self) -> u64 {
+        u64::from(self.mode().period_ms())
+    }
+
     /// Returns None when the screen has closed.
     fn read_commands(&mut self) -> Option<()> {
         loop {
-            match self.commands.try_recv() {
-                Ok(Command::Configure(s, rx)) => (self.settings, self.rx_hz) = (s, rx),
-                Ok(Command::Tune(hz)) => self.tune = Some(hz),
-                Err(TryRecvError::Empty) => return Some(()),
+            let now = now_ms();
+            let result = match self.commands.try_recv() {
+                Ok(Command::Configure(c)) => {
+                    self.controls = c;
+                    let s = &self.controls.settings;
+                    let ok = valid_call(&s.call) && valid_grid(&s.grid);
+                    let (call, grid) = if ok { (s.call.as_str(), s.grid.as_str()) } else { ("", "") };
+                    self.engine.configure(call, grid, u64::from(s.mode.period_ms()));
+                    Ok(())
+                }
+                Ok(Command::Tune(hz)) => {
+                    self.engine.clear(); // never transmit on the new band unasked
+                    self.tune = Some(hz);
+                    Ok(())
+                }
+                Ok(Command::Power(p)) => {
+                    self.power = Some(p.min(100));
+                    Ok(())
+                }
+                Ok(Command::CallCq { first }) => self.engine.call_cq(first, now),
+                Ok(Command::Answer { start_ms, heard }) => self.engine.answer(start_ms / self.period_ms(), &heard, now),
+                Ok(Command::Resume) => self.engine.resume(now),
+                Ok(Command::Stop) => {
+                    self.engine.stop();
+                    Ok(())
+                }
+                Ok(Command::LogNow) => {
+                    match self.engine.log_now(now) {
+                        Some(f) => self.log(&f),
+                        None => self.out.send(Event::Problem("There is no unlogged contact".into())),
+                    }
+                    Ok(())
+                }
+                Ok(Command::Resend(q)) => {
+                    if self.send_to_logger(&q) {
+                        self.out.send(Event::Problem(format!("Sent {} to {}", q.call, self.udp_address)));
+                    }
+                    Ok(())
+                }
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return None,
+            };
+            if let Err(why) = result {
+                self.out.send(Event::Problem(why));
+            }
+        }
+        self.show_status();
+        Some(())
+    }
+
+    fn show_status(&mut self) {
+        let status = self.engine.status();
+        if status != self.shown {
+            self.shown = status.clone();
+            self.out.send(Event::Qso(status));
+        }
+    }
+
+    fn handle(&mut self, events: Vec<qso::Event>) {
+        for e in events {
+            match e {
+                qso::Event::Log(f) => self.log(&f),
+                qso::Event::Stopped(why) | qso::Event::Note(why) => self.out.send(Event::Problem(why)),
             }
         }
     }
 
+    fn log(&mut self, f: &Finished) {
+        let report = |r: Option<i32>| r.map_or(String::new(), |n| format!("{n:+03}"));
+        let s = &self.controls.settings;
+        let freq_hz = self.dial_hz + u64::from(self.controls.tx_hz);
+        let q = Qso {
+            call: f.call.clone(),
+            grid: f.grid.clone(),
+            mode: s.mode.name().into(),
+            report_sent: report(f.report_sent),
+            report_received: report(f.report_received),
+            start: Utc::from_unix_ms(f.start_ms as i64),
+            end: Utc::from_unix_ms(f.end_ms as i64),
+            freq_hz,
+            band: band_of(self.dial_hz).unwrap_or("").into(),
+            my_call: s.call.clone(),
+            my_grid: s.grid.clone(),
+            tx_power: String::new(),
+            comment: String::new(),
+        };
+        let saved = self.logbook.add(&q);
+        // Before sending, so that a failure to send is what stays on the screen.
+        self.out.send(Event::Log(vec![q.clone()]));
+        self.send_to_logger(&q);
+        if let Err(e) = saved {
+            self.out.send(Event::Problem(format!("{} IS NOT IN THE LOG FILE: {e}", q.call)));
+        }
+    }
+
+    /// Open the socket for the logging program again if its address changed.
+    fn check_logger(&mut self) {
+        let address = &self.controls.settings.log_address;
+        if *address != self.udp_address {
+            self.udp_address = address.clone();
+            // "address" or "address:port"
+            let target = address.parse().ok().or_else(|| Some(SocketAddr::new(address.parse().ok()?, PORT)));
+            self.udp = target.and_then(|t| Broadcaster::new(t, "Workstation").ok());
+            self.heartbeat = Instant::now();
+        }
+        if let Some(udp) = self.udp.as_ref().filter(|_| self.heartbeat <= Instant::now()) {
+            let _ = udp.heartbeat(); // the network may come and go
+            self.heartbeat = Instant::now() + Duration::from_secs(15);
+        }
+    }
+
+    /// Returns whether it was sent. There is no way to know if it arrived.
+    fn send_to_logger(&mut self, q: &Qso) -> bool {
+        self.check_logger();
+        let result = match &self.udp {
+            Some(u) => u.logged(q),
+            None if self.udp_address.is_empty() => return false, // the screen says so
+            None => Err(io::Error::other("check its address in Settings")),
+        };
+        if let Err(e) = &result {
+            self.out.send(Event::Problem(format!("{} was not sent to the logging program: {e}", q.call)));
+        }
+        result.is_ok()
+    }
+
     fn run(&mut self) -> io::Result<()> {
-        let ip = self.settings.radio_ip.clone();
-        let mut radio = if ip.is_empty() {
+        let ip = self.controls.settings.radio_ip.clone();
+        let mut radio = if let Some((address, port)) = self.simulated {
+            Radio::connect_to(address, port)?
+        } else if ip.is_empty() {
             Radio::find()?
         } else {
             Radio::connect(ip.parse::<IpAddr>().map_err(|_| io::Error::other("the radio address in Settings is not valid"))?)?
         };
+        if self.left_keyed {
+            radio.set_transmit(false)?;
+            self.left_keyed = false;
+        }
+        let result = self.session(&mut radio, &ip);
+        self.sending = None;
+        self.tx_stream = None;
+        if radio.keyed() {
+            // If this fails, the next connection tries again.
+            self.left_keyed = radio.set_transmit(false).is_err();
+        }
+        self.out.send(Event::Sending(None));
+        result
+    }
+
+    fn session(&mut self, radio: &mut Radio, ip: &str) -> io::Result<()> {
         if radio.state.gui_clients.is_empty() {
-            let id = radio.start_own_session(&self.settings.flex_client_id, 14_074_000)?;
-            if id != self.settings.flex_client_id {
-                self.settings.flex_client_id = id.clone();
+            let id = radio.start_own_session(&self.controls.settings.flex_client_id, 14_074_000)?;
+            if id != self.controls.settings.flex_client_id {
+                self.controls.settings.flex_client_id = id.clone();
                 self.out.send(Event::FlexClient(id));
             }
+            radio.set_transmit_option("rfpower", &self.controls.settings.power.to_string())?;
         }
         let (slice, dax) = radio
             .state
@@ -125,52 +415,47 @@ impl Link {
             .iter()
             .find_map(|(n, s)| Some((*n, s.get("dax").parse::<u32>().ok().filter(|d| *d > 0)?)))
             .ok_or_else(|| io::Error::other("turn on a DAX channel for a slice in your radio program"))?;
+        // Transmit settings belong to the program that owns the slice.
+        let owner = radio.state.slices[&slice].get("client_handle").to_string();
+        if radio.state.gui_clients.contains_key(&owner) && !owner.trim_start_matches("0x").eq_ignore_ascii_case(&radio.state.handle) {
+            radio.join(&owner)?;
+        }
+        let meters = radio.start_transmit_meters()?;
         let stream = radio.start_receive_audio(dax)?;
-        let socket = radio.audio_socket()?;
-        let (audio_tx, audio) = mpsc::channel::<(u64, Vec<f32>)>();
-        thread::spawn(move || {
-            let mut buf = [0u8; 9000];
-            let mut last: Option<u8> = None;
-            while let Ok(n) = socket.receive(&mut buf, Duration::from_secs(3)) {
-                let Some(mut p) = parse_audio(&buf[..n]).filter(|p| p.stream == stream) else {
-                    // Other packets must not hide that the audio has stopped,
-                    // which the main loop notices.
-                    if audio_tx.send((0, Vec::new())).is_err() {
-                        return;
-                    }
-                    continue;
-                };
-                // Replace lost packets with silence to keep the timing right.
-                let lost = last.map_or(0, |l| p.sequence.wrapping_sub(l + 1) & 15);
-                last = Some(p.sequence);
-                if lost > 0 {
-                    p.samples.splice(0..0, vec![0.0; usize::from(lost) * FRAMES_PER_PACKET]);
-                }
-                if audio_tx.send((now_ms(), p.samples)).is_err() {
-                    return;
-                }
-            }
-        });
+        let packets = receive_packets(radio.audio_socket()?, stream);
         let name = format!("Flex slice {}", radio.state.slices[&slice].get("index_letter"));
         self.out.send(Event::Connected { radio: name });
 
         let mut halver = Halver::default();
         let mut spectrum = Spectrum::default();
-        let mut periods = Periods::new(self.settings.mode, 0);
+        let mut periods = Periods::new(self.mode(), 0);
         let mut dial = (0, String::new());
+        let mut power = None;
         let mut last_audio = Instant::now();
         loop {
-            radio.poll(Duration::from_millis(30))?;
+            radio.poll(Duration::from_millis(if self.sending.is_some() { 10 } else { 30 }))?;
             if self.read_commands().is_none() {
                 return Ok(());
             }
-            if self.settings.radio_ip != ip {
+            if self.controls.settings.radio_ip != ip {
                 return Err(io::Error::other("radio address changed"));
             }
-            if let Some(hz) = self.tune.take()
-                && let Err(e) = radio.tune(slice, hz)
+            self.check_logger();
+            if let Some(hz) = self.tune.take() {
+                self.end_transmission(radio)?;
+                if let Err(e) = radio.tune(slice, hz) {
+                    self.out.send(Event::Problem(e.to_string()));
+                }
+            }
+            if let Some(p) = self.power.take()
+                && let Err(e) = radio.set_transmit_option("rfpower", &p.to_string())
             {
                 self.out.send(Event::Problem(e.to_string()));
+            }
+            let now_power = radio.state.transmit.get("rfpower").and_then(|p| p.parse().ok());
+            if now_power != power {
+                power = now_power;
+                power.into_iter().for_each(|p| self.out.send(Event::Power(p)));
             }
             let Some(s) = radio.state.slices.get(&slice) else {
                 return Err(io::Error::other("the slice was closed"));
@@ -180,68 +465,314 @@ impl Link {
             }
             let new = (s.freq_hz(), s.get("mode").to_string());
             if new != dial {
+                if self.dial_hz != 0 && (new.0 != self.dial_hz || dial.0 != 0) {
+                    // The radio was moved. Any contact belongs to the old frequency.
+                    self.engine.clear();
+                }
                 self.out.send(Event::Dial { hz: new.0, radio_mode: new.1.clone() });
+                self.dial_hz = new.0;
                 dial = new;
             }
-            periods.set(self.settings.mode, dial.0);
+            periods.set(self.mode(), dial.0);
+            while let Ok(d) = self.decoded.try_recv() {
+                if d.mode == self.mode() {
+                    let period = d.start_ms / self.period_ms();
+                    let events = self.engine.heard(period, &d.list, now_ms());
+                    self.handle(events);
+                    if d.last_pass {
+                        self.final_pass = period;
+                    }
+                }
+            }
             loop {
-                let (arrived, samples) = match audio.try_recv() {
-                    Ok(a) => a,
+                let (arrived, samples) = match packets.try_recv() {
+                    Ok(Packet::Audio(arrived, samples)) => (arrived, samples),
+                    Ok(Packet::Meters(list)) => {
+                        self.read_meters(&list, &meters);
+                        continue;
+                    }
+                    Ok(Packet::Other) => continue,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Err(io::Error::other("the radio stopped sending audio")),
                 };
-                if samples.is_empty() {
-                    continue;
-                }
                 last_audio = Instant::now();
                 let samples = halver.process(&samples);
                 for row in spectrum.push(&samples) {
                     self.out.send(Event::Row(row));
                 }
-                if let Some(job) = periods.push(arrived, &samples) {
-                    let _ = self.jobs.send(DecodeJob { job, settings: self.settings.clone(), rx_hz: self.rx_hz });
+                if self.sending.is_some() {
+                    periods.skip();
                 }
+                if let Some(job) = periods.push(arrived, &samples) {
+                    // The decoder tries hardest here.
+                    let listen = Some(self.engine.status().freq_hz).filter(|f| *f > 0).unwrap_or(self.controls.rx_hz);
+                    let _ = self.jobs.send(DecodeJob {
+                        job,
+                        controls: Controls { rx_hz: listen, ..self.controls.clone() },
+                        his_call: self.engine.status().call,
+                        progress: self.engine.progress(),
+                    });
+                }
+            }
+            // Some radios send no receive audio while transmitting.
+            if self.sending.is_some() {
+                last_audio = Instant::now();
             }
             if last_audio.elapsed() > Duration::from_secs(3) {
                 return Err(io::Error::other("the radio stopped sending audio"));
             }
+            self.transmit(radio, slice)?;
+            self.show_status();
         }
+    }
+
+    fn read_meters(&mut self, list: &[(u16, f32)], names: &std::collections::HashMap<u16, String>) {
+        for (id, value) in list {
+            match names.get(id).map(String::as_str) {
+                Some("FWDPWR") => self.watts = 10f32.powf((value - 30.0) / 10.0),
+                Some("SWR") => self.swr = *value,
+                _ => continue,
+            }
+            if self.sending.is_some() {
+                self.out.send(Event::Meters { watts: self.watts, swr: self.swr });
+            }
+        }
+    }
+
+    /// Unkey, if we are transmitting.
+    fn end_transmission(&mut self, radio: &mut Radio) -> io::Result<()> {
+        if self.sending.take().is_some() || radio.keyed() {
+            radio.set_transmit(false)?;
+            self.high_swr = None;
+            self.out.send(Event::Sending(None));
+        }
+        Ok(())
+    }
+
+    /// Something is wrong: unkey, switch transmitting off, and say why.
+    fn abort(&mut self, radio: &mut Radio, why: String) -> io::Result<()> {
+        self.engine.stop();
+        self.end_transmission(radio)?;
+        self.out.send(Event::Problem(why));
+        Ok(())
+    }
+
+    /// Start, watch over, and end transmissions.
+    fn transmit(&mut self, radio: &mut Radio, slice: u32) -> io::Result<()> {
+        if self.sending.is_some() {
+            return self.watch(radio);
+        }
+        if !self.engine.enabled() {
+            // Give the radio's transmit audio back to other programs.
+            if let Some(id) = self.tx_stream.take() {
+                radio.end_stream(id)?;
+            }
+            return Ok(());
+        }
+        if self.tx_stream.is_none()
+            && let Err(e) = self.prepare(radio)
+        {
+            return self.abort(radio, format!("Not transmitting: {e}"));
+        }
+        let now = now_ms();
+        let period = now / self.period_ms();
+        let into = now % self.period_ms();
+        if !self.engine.is_our_period(period) || self.considered == period {
+            return Ok(());
+        }
+        if into > self.period_ms() / 5 {
+            self.considered = period; // too late to be decoded; wait for our next turn
+            return Ok(());
+        }
+        let known = self.engine.answered(period - 1) || self.final_pass >= period - 1;
+        if !known && into < DECODE_WAIT_MS {
+            return Ok(());
+        }
+        self.considered = period;
+        let (message, events) = self.engine.next(now);
+        self.handle(events);
+        if let Some(text) = message
+            && let Err(e) = self.begin(radio, slice, text, period * self.period_ms())
+        {
+            self.abort(radio, format!("Not transmitting: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Get everything ready as soon as transmitting is switched on, since this
+    /// takes about a second. Later calls find little or nothing to do.
+    fn prepare(&mut self, radio: &mut Radio) -> io::Result<u32> {
+        if self.encoder.is_none() {
+            fs::create_dir_all(&self.encoder_work)?;
+            self.encoder = Some(Helper::start(&helper_path()?, &self.encoder_work)?);
+        }
+        if !radio.has_guard() {
+            #[cfg(not(test))]
+            let guard = flex::Guard::start(radio.address())?;
+            #[cfg(test)]
+            let guard = crate::simulation::guard(radio.address())?;
+            radio.set_guard(guard);
+        }
+        if radio.state.transmit.get("dax").is_none_or(|d| d != "1") {
+            radio.set_transmit_option("dax", "1")?;
+        }
+        if let Some(id) = self.tx_stream.filter(|id| !radio.transmit_audio_selected(*id)) {
+            radio.end_stream(id)?;
+            self.tx_stream = None;
+        }
+        match self.tx_stream {
+            Some(id) => Ok(id),
+            None => Ok(*self.tx_stream.insert(radio.start_transmit_audio()?)),
+        }
+    }
+
+    fn begin(&mut self, radio: &mut Radio, slice: u32, text: String, period_start: u64) -> io::Result<()> {
+        let refuse = |why: &str| Err(io::Error::other(why.to_string()));
+        let s = &radio.state.slices[&slice];
+        if s.get("mode") != "DIGU" {
+            return refuse("the radio is not in DIGU");
+        }
+        if !s.is_on("tx") {
+            return refuse("another slice is selected for transmitting");
+        }
+        let lock = &radio.state.interlock;
+        if !matches!(lock.get("state").map_or("", String::as_str), "READY" | "RECEIVE") {
+            return refuse(&format!("the radio is not ready ({})", lock.get("reason").map_or("no reason given", String::as_str)));
+        }
+        let highest = radio.state.transmit.get("hi").and_then(|h| h.parse::<u32>().ok()).unwrap_or(u32::MAX);
+        let mode = self.mode();
+        if self.controls.tx_hz + 100 > highest {
+            return refuse(&format!("the radio's transmit filter ends at {highest} Hz; choose a lower transmit frequency"));
+        }
+
+        let stream = self.prepare(radio)?;
+        let encoded = match self.encoder.as_mut().expect("started by prepare").encode(mode, &text) {
+            Ok(e) => e,
+            Err(e) => {
+                self.encoder = None;
+                return Err(e);
+            }
+        };
+        let plain = |t: &str| t.replace(['<', '>'], "");
+        if plain(&encoded.sent) != plain(&text) {
+            return refuse(&format!("\"{text}\" would be sent as \"{}\"", encoded.sent));
+        }
+        let signal = modem::synthesize(mode, &encoded.tones, f64::from(self.controls.tx_hz), DAX_RATE);
+
+        let socket = radio.audio_socket()?;
+        (self.watts, self.swr, self.high_swr) = (0.0, 1.0, None);
+        radio.set_transmit(true)?;
+        let wait = (period_start + transmit::start_delay_ms(mode)) as i64 - now_ms() as i64;
+        self.out.send(Event::Sending(Some(text)));
+        self.sending = Some(transmit::send(socket, stream, signal, wait));
+        Ok(())
+    }
+
+    /// Check on the transmission in progress.
+    fn watch(&mut self, radio: &mut Radio) -> io::Result<()> {
+        let Some(tx) = &mut self.sending else { return Ok(()) };
+        let state = radio.state.interlock.get("state").map_or("", String::as_str);
+        tx.confirmed |= state == "TRANSMITTING";
+        if !self.engine.enabled() {
+            return self.end_transmission(radio); // the operator pressed stop
+        }
+        if !tx.confirmed && tx.began.elapsed() > Duration::from_secs(1) {
+            let reason = radio.state.interlock.get("reason").cloned().unwrap_or_default();
+            return self.abort(radio, format!("The radio did not transmit {reason}"));
+        }
+        if tx.confirmed && state != "TRANSMITTING" && !tx.done() {
+            return self.abort(radio, "The radio stopped transmitting".into());
+        }
+        if Instant::now() > tx.limit {
+            return self.abort(radio, "Transmission ran too long".into());
+        }
+        if self.swr > MAX_SWR && self.watts > 1.0 {
+            let since = *self.high_swr.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(700) {
+                return self.abort(radio, format!("Stopped: SWR is {:.1}", self.swr));
+            }
+        } else {
+            self.high_swr = None;
+        }
+        if tx.done() {
+            self.end_transmission(radio)?;
+            let events = self.engine.sent(now_ms());
+            self.handle(events);
+        }
+        Ok(())
     }
 }
 
+/// Read the radio's packets on their own thread, so none are lost.
+fn receive_packets(socket: AudioSocket, stream: u32) -> Receiver<Packet> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0u8; 9000];
+        let mut last: Option<u8> = None;
+        while let Ok(n) = socket.receive(&mut buf, Duration::from_secs(20)) {
+            let packet = if let Some(mut p) = parse_audio(&buf[..n]).filter(|p| p.stream == stream) {
+                // Replace lost packets with silence to keep the timing right.
+                let lost = last.map_or(0, |l| p.sequence.wrapping_sub(l + 1) & 15);
+                last = Some(p.sequence);
+                if lost > 0 {
+                    p.samples.splice(0..0, vec![0.0; usize::from(lost) * FRAMES_PER_PACKET]);
+                }
+                Packet::Audio(now_ms(), p.samples)
+            } else if let Some(m) = parse_meters(&buf[..n]) {
+                Packet::Meters(m)
+            } else {
+                Packet::Other
+            };
+            if tx.send(packet).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
 /// Find the decoder: next to this program, or where the build puts it.
-fn helper_path() -> io::Result<PathBuf> {
+pub fn helper_path() -> io::Result<PathBuf> {
     let name = format!("ws-decoder{}", env::consts::EXE_SUFFIX);
     let beside = env::current_exe()?.with_file_name(&name);
     let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../decoder/build").join(&name);
     [beside, built].into_iter().find(|p| p.is_file()).ok_or_else(|| io::Error::other("decoder not found; build it as the README describes"))
 }
 
-/// Where the decoder keeps scratch files. The screen deletes it on closing.
-pub fn work_folder() -> PathBuf {
-    env::temp_dir().join(format!("workstation-{}", std::process::id()))
+/// Where the helpers keep scratch files. The screen deletes it on closing.
+pub fn work_folder(log_file: &Path) -> PathBuf {
+    // The log file keeps simulated stations in one process apart.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    log_file.hash(&mut h);
+    env::temp_dir().join(format!("workstation-{}-{:x}", std::process::id(), h.finish()))
 }
 
-fn decode_jobs(jobs: &Receiver<DecodeJob>, out: &Out) {
-    let work = work_folder();
+fn decode_jobs(jobs: &Receiver<DecodeJob>, out: &Out, decoded: &Sender<Decoded>, work: &Path) {
     let mut helper: Option<Helper> = None;
     let mut spots = PskReporter::default();
     loop {
-        let Ok(DecodeJob { job, settings, rx_hz }) = jobs.recv() else { return };
+        let Ok(DecodeJob { job, controls, his_call, progress }) = jobs.recv() else { return };
+        let settings = &controls.settings;
         let result = (|| {
             if helper.is_none() {
-                fs::create_dir_all(&work)?;
-                helper = Some(Helper::start(&helper_path()?, &work)?);
+                fs::create_dir_all(work)?;
+                helper = Some(Helper::start(&helper_path()?, work)?);
             }
             let sec = job.start_ms / 1000 % 86_400;
             let utc = (sec / 3600 * 10_000 + sec / 60 % 60 * 100 + sec % 60) as u32;
             let mut request = DecodeRequest::new(job.mode, utc, job.stage);
-            request.rx_hz = rx_hz;
+            request.rx_hz = controls.rx_hz;
+            request.tx_hz = controls.tx_hz;
             if valid_call(&settings.call) {
                 request.my_call = settings.call.clone();
             }
             if valid_grid(&settings.grid) {
                 request.my_grid = settings.grid[..4].to_string();
+            }
+            if !request.my_call.is_empty() && !his_call.is_empty() {
+                request.his_call = his_call;
+                request.progress = progress;
             }
             helper.as_mut().expect("started above").decode(&request, &job.audio)
         })();
@@ -255,12 +786,19 @@ fn decode_jobs(jobs: &Receiver<DecodeJob>, out: &Out) {
         };
         if settings.psk_reporter && valid_call(&settings.call) && valid_grid(&settings.grid) {
             for d in &list {
-                spots_from(d, &job, &settings).into_iter().for_each(|s| spots.add(s));
+                spots_from(d, &job, settings).into_iter().for_each(|s| spots.add(s));
             }
         } else {
             spots.clear();
         }
         let last_pass = job.mode.decode_stages().last() == Some(&job.stage);
+        let heard = |d: &Decode| Heard {
+            message: d.message.clone(),
+            snr_db: d.snr_db,
+            freq_hz: d.freq_hz,
+            doubtful: d.low_confidence,
+        };
+        let _ = decoded.send(Decoded { start_ms: job.start_ms, mode: job.mode, last_pass, list: list.iter().map(heard).collect() });
         out.send(Event::Decodes { start_ms: job.start_ms, dial_hz: job.dial_hz, mode: job.mode, last_pass, list });
         // Send after decoding is done for the period, when there is time.
         if last_pass && settings.psk_reporter {
@@ -282,8 +820,8 @@ fn decode_jobs(jobs: &Receiver<DecodeJob>, out: &Out) {
 
 /// Spot confident decodes that identify the sender with a CQ or a grid.
 fn spots_from(d: &Decode, job: &Job, settings: &Settings) -> Option<Spot> {
-    let p = message::parse(&d.message);
-    let me = message::base_call(&p.from) == message::base_call(&settings.call);
+    let p = qso::parse(&d.message);
+    let me = qso::base_call(&p.from) == qso::base_call(&settings.call);
     (!d.low_confidence && !p.from.is_empty() && !me && (p.cq || !p.grid.is_empty())).then(|| Spot {
         call: p.from,
         grid: p.grid,

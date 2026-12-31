@@ -1,0 +1,577 @@
+//! Tests against a simulated Flex with other stations on the air. They run in
+//! real time and need the decoder, so they only run when asked:
+//!
+//!   cargo test --release -p workstation -- --ignored
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::{env, fs, process, thread};
+
+use flex::{DAX_RATE, FRAMES_PER_PACKET, Halver, audio_packet, parse_audio};
+use logging::Logbook;
+use modem::{DecodeRequest, Helper, Mode};
+use qso::{Engine, Finished, Heard};
+
+use crate::period::Periods;
+use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
+use crate::settings::Settings;
+use crate::transmit::start_delay_ms;
+
+const RX_STREAM: u32 = 0x0400_0001;
+const TX_STREAM: u32 = 0x8400_0001;
+const DIAL_HZ: u64 = 14_080_000;
+
+/// How the simulated radio should misbehave.
+#[derive(Clone, Copy, Default)]
+struct Faults {
+    refuses_to_transmit: bool,
+    high_swr: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    keyed: AtomicBool,
+    udp_port: AtomicU16,
+    /// Every key-down and key-up, in Unix milliseconds.
+    keying: Mutex<Vec<(bool, u64)>>,
+    /// Audio that arrived while the radio was not keyed.
+    stray_audio: AtomicBool,
+    commands: Mutex<Vec<String>>,
+    /// Messages the other station decoded from us.
+    decoded: Mutex<Vec<(String, f32)>>,
+    their_log: Mutex<Vec<Finished>>,
+}
+
+struct Simulation {
+    shared: Arc<Shared>,
+    background: Option<Background>,
+    folder: PathBuf,
+    mode: Mode,
+    /// Stands in for the logging program.
+    logger: UdpSocket,
+}
+
+/// Another station on the air.
+struct Station {
+    call: String,
+    engine: Engine,
+    /// Their signal and the time it starts.
+    signal: Option<(u64, Vec<f32>)>,
+    tone_hz: f64,
+    considered: u64,
+    worked: bool,
+}
+
+/// The program's side of the radio's command connection.
+fn serve(stream: TcpStream, shared: &Shared, faults: Faults) {
+    let mut out = stream.try_clone().unwrap();
+    let say = |out: &mut TcpStream, text: &str| drop(out.write_all(format!("{text}\n").as_bytes()));
+    let mut udp_port = 0;
+    say(&mut out, "V1.4.0.0");
+    say(&mut out, "H12345678");
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { break };
+        let (n, command) = line.strip_prefix('C').and_then(|l| l.split_once('|')).unwrap();
+        shared.commands.lock().unwrap().push(command.to_string());
+        let reply = match command {
+            "meter list" => "7.src=TX-#7.nam=FWDPWR#8.src=TX-#8.nam=SWR".into(),
+            c if c.starts_with("stream create type=dax_rx") => format!("{RX_STREAM:08X}"),
+            c if c.starts_with("stream create type=dax_tx") => format!("{TX_STREAM:08X}"),
+            _ => String::new(),
+        };
+        say(&mut out, &format!("R{n}|0|{reply}"));
+        let status = match command {
+            "sub client all" => "client 0x00000001 connected client_id=AAAA-1111 program=Simulated",
+            "sub slice all" => "slice 0 in_use=1 RF_frequency=14.080000 mode=DIGU dax=1 tx=1 client_handle=0x00000001 index_letter=A",
+            "sub tx all" | "client bind client_id=AAAA-1111" => "transmit rfpower=10 dax=0 lo=0 hi=3000",
+            c if c.starts_with("stream set") => "stream 0x84000001 type=dax_tx tx=1",
+            "xmit 1" if !faults.refuses_to_transmit => "interlock state=TRANSMITTING",
+            _ => "",
+        };
+        if !status.is_empty() {
+            say(&mut out, &format!("S12345678|{status}"));
+        }
+        if matches!(command, "sub tx all" | "xmit 0") {
+            let on = command == "sub tx all" && shared.keyed.load(SeqCst) && !faults.refuses_to_transmit;
+            say(&mut out, &format!("S0|interlock state={} reason=", if on { "TRANSMITTING" } else { "READY" }));
+        }
+        if let Some(port) = command.strip_prefix("client udpport ") {
+            udp_port = port.parse().unwrap();
+        }
+        if command.starts_with("stream create type=dax_rx") {
+            shared.udp_port.store(udp_port, SeqCst); // each connection has its own
+        }
+        if let Some(on) = command.strip_prefix("xmit ") {
+            let on = on == "1";
+            if shared.keyed.swap(on, SeqCst) != on {
+                shared.keying.lock().unwrap().push((on, now_ms()));
+            }
+        }
+    }
+}
+
+/// The other stations, and the air between us. `their_calls` has spaces between.
+fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: PathBuf, their_calls: &str, answers_cq: bool, calls_cq: bool) {
+    let period_ms = u64::from(mode.period_ms());
+    let helper = |name: &str| {
+        let work = folder.join(name);
+        fs::create_dir_all(&work).unwrap();
+        Helper::start(&receiver::helper_path().unwrap(), &work).unwrap()
+    };
+    let (mut decoder, mut encoder) = (helper("decoder"), helper("encoder"));
+    let mut stations: Vec<Station> = their_calls
+        .split(' ')
+        .zip([1200.0, 700.0])
+        .map(|(call, tone_hz)| {
+            let mut engine = Engine::new(period_ms);
+            engine.configure(call, "EN37", period_ms);
+            if calls_cq {
+                engine.call_cq(true, now_ms()).unwrap();
+            }
+            Station { call: call.into(), engine, signal: None, tone_hz, considered: 0, worked: false }
+        })
+        .collect();
+    let mut periods = Periods::new(mode, DIAL_HZ);
+    let mut halver = Halver::default();
+    let mut from_us: VecDeque<Vec<f32>> = VecDeque::new();
+    let mut random = 1u32;
+    let (start, start_ms) = (Instant::now(), now_ms());
+    udp.set_nonblocking(true).unwrap();
+    let log = |events: Vec<qso::Event>, worked: &mut bool| {
+        for e in events {
+            if let qso::Event::Log(f) = e {
+                *worked = true;
+                shared.their_log.lock().unwrap().push(f);
+            }
+        }
+    };
+    for n in 0u64.. {
+        let at = Duration::from_secs_f64((n * FRAMES_PER_PACKET as u64) as f64 / f64::from(DAX_RATE));
+        thread::sleep(at.saturating_sub(start.elapsed()));
+        let now = start_ms + at.as_millis() as u64;
+        let mut buf = [0u8; 9000];
+        loop {
+            match udp.recv_from(&mut buf) {
+                Ok((size, _)) => {
+                    let p = parse_audio(&buf[..size]).unwrap();
+                    assert_eq!(p.stream, TX_STREAM);
+                    if shared.keyed.load(SeqCst) {
+                        from_us.push_back(p.samples);
+                    } else if shared.keying.lock().unwrap().last().is_none_or(|k| now_ms() - k.1 > 60) {
+                        // Later than packets that were already on their way.
+                        shared.stray_audio.store(true, SeqCst);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let mut noise = || {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            (random as f32 / u32::MAX as f32 - 0.5) * 0.02
+        };
+        let period = now / period_ms;
+        for s in &mut stations {
+            if calls_cq && s.worked && s.engine.status().call.is_empty() {
+                s.engine.stop(); // one contact is enough
+            }
+            if s.engine.is_our_period(period) && s.considered != period {
+                s.considered = period;
+                let (message, events) = s.engine.next(now);
+                log(events, &mut s.worked);
+                if let Some(m) = message {
+                    let e = encoder.encode(mode, &m).unwrap();
+                    s.signal = Some((period * period_ms + start_delay_ms(mode), modem::synthesize(mode, &e.tones, s.tone_hz, DAX_RATE)));
+                    log(s.engine.sent(now), &mut s.worked);
+                }
+            }
+        }
+        // What the program hears: noise and their signal, or nothing while it transmits.
+        let keyed = shared.keyed.load(SeqCst);
+        let heard: Vec<f32> = (0..FRAMES_PER_PACKET as u64)
+            .map(|i| {
+                let signals = stations.iter().filter_map(|s| s.signal.as_ref());
+                let their: f32 = signals
+                    .map(|(t, s)| {
+                        let position = (now as i64 - *t as i64) * i64::from(DAX_RATE) / 1000 + i as i64;
+                        usize::try_from(position).ok().and_then(|p| s.get(p)).copied().unwrap_or(0.0)
+                    })
+                    .sum();
+                if keyed { 0.0 } else { noise() + 0.02 * their }
+            })
+            .collect();
+        let port = shared.udp_port.load(SeqCst);
+        if port != 0 {
+            let to = SocketAddr::from(([127, 0, 0, 1], port));
+            let _ = udp.send_to(&audio_packet(RX_STREAM, (n % 16) as u8, &heard), to);
+            if keyed && n % 20 == 0 {
+                // 10 W, and SWR 1.2 or 5.
+                let swr: i16 = if faults.high_swr { 5 * 128 } else { 154 };
+                let mut p = audio_packet(0, 0, &[0.0]);
+                p[14..16].copy_from_slice(&0x8002u16.to_be_bytes());
+                p[28..36].copy_from_slice(&[0, 7, 20, 0, 0, 8, swr.to_be_bytes()[0], swr.to_be_bytes()[1]]);
+                let _ = udp.send_to(&p, to);
+            }
+        }
+        // What they hear.
+        let sent = from_us.pop_front().unwrap_or_else(|| vec![0.0; FRAMES_PER_PACKET]);
+        let ours: Vec<f32> = sent.iter().map(|v| 0.02 * v + noise()).collect();
+        if let Some(job) = periods.push(now, &halver.process(&ours)) {
+            let found = decoder.decode(&DecodeRequest::new(mode, 0, job.stage), &job.audio).unwrap();
+            let period = job.start_ms / period_ms;
+            for d in &found {
+                shared.decoded.lock().unwrap().push((d.message.clone(), d.dt_s));
+            }
+            let heard: Vec<Heard> = found
+                .iter()
+                .map(|d| Heard { message: d.message.clone(), snr_db: d.snr_db, freq_hz: d.freq_hz, doubtful: d.low_confidence })
+                .collect();
+            for s in &mut stations {
+                // An operator who answers our CQ, and also when we call later.
+                let call = heard.iter().find(|h| h.message.starts_with("CQ ") || h.message.starts_with(&s.call));
+                if let Some(h) = call.filter(|_| answers_cq && !s.worked && !s.engine.enabled()) {
+                    s.engine.answer(period, h, now).unwrap();
+                } else {
+                    log(s.engine.heard(period, &heard, now), &mut s.worked);
+                }
+            }
+        }
+    }
+}
+
+impl Simulation {
+    fn start(name: &str, mode: Mode, their_calls: &'static str, answers_cq: bool, calls_cq: bool, faults: Faults) -> Simulation {
+        let folder = env::temp_dir().join(format!("workstation-test-{}-{name}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let shared = Arc::new(Shared::default());
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let radio = (tcp.local_addr().unwrap(), udp.local_addr().unwrap().port());
+        let s = shared.clone();
+        thread::spawn(move || {
+            for c in tcp.incoming() {
+                let s = s.clone();
+                thread::spawn(move || serve(c.unwrap(), &s, faults));
+            }
+        });
+        let (s, f) = (shared.clone(), folder.clone());
+        thread::spawn(move || air(&udp, &s, faults, mode, f, their_calls, answers_cq, calls_cq));
+
+        let logger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        logger.set_nonblocking(true).unwrap();
+        let log_address = logger.local_addr().unwrap().to_string();
+        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, ..Default::default() };
+        let controls = Controls { settings, rx_hz: 1200, tx_hz: 1700 };
+        let background = receiver::start(Default::default(), controls.clone(), folder.join("log.adi"), Some(radio));
+        background.send(Command::Configure(controls));
+        Simulation { shared, background: Some(background), folder, mode, logger }
+    }
+
+    fn send(&self, c: Command) {
+        self.background.as_ref().unwrap().send(c);
+    }
+
+    /// Contacts the logging program was sent since the last time we asked, in
+    /// WSJT-X's "QSO Logged" and "Logged ADIF" messages.
+    fn sent_to_logger(&self) -> (Vec<String>, Vec<String>) {
+        thread::sleep(Duration::from_millis(300));
+        let (mut logged, mut adif) = (Vec::new(), Vec::new());
+        let mut buf = [0u8; 2000];
+        while let Ok(n) = self.logger.recv(&mut buf) {
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            match buf[11] {
+                5 => logged.push(text),
+                12 => adif.push(text),
+                _ => {}
+            }
+        }
+        (logged, adif)
+    }
+
+    /// Wait for an event that `pick` accepts.
+    fn wait<T>(&self, seconds: u64, what: &str, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        let events = &self.background.as_ref().unwrap().events;
+        while let Ok(e) = events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            let s = now_ms() as f64 / 1000.0 % 60.0;
+            match &e {
+                Event::Problem(p) | Event::Disconnected { why: p } => println!("{s:6.2} [{what}] {p}"),
+                Event::Sending(Some(t)) => println!("{s:6.2} [{what}] sending {t}"),
+                Event::Decodes { list, .. } if !list.is_empty() => {
+                    println!("{s:6.2} [{what}] heard {:?}", list.iter().map(|d| &d.message).collect::<Vec<_>>());
+                }
+                _ => {}
+            }
+            if let Some(t) = pick(e) {
+                return t;
+            }
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn wait_problem(&self, seconds: u64, text: &str) {
+        self.wait(seconds, text, |e| matches!(e, Event::Problem(p) if p.contains(text)).then_some(()));
+    }
+
+    fn wait_sending(&self, seconds: u64) {
+        self.wait(seconds, "transmission", |e| matches!(e, Event::Sending(Some(_))).then_some(()));
+    }
+
+    fn keyed(&self) -> bool {
+        self.shared.keyed.load(SeqCst)
+    }
+
+    /// Checks that hold for every transmission.
+    fn check_keying(&self) {
+        assert!(!self.keyed(), "left transmitting");
+        assert!(!self.shared.stray_audio.load(SeqCst), "sent audio while not keyed");
+        let period = u64::from(self.mode.period_ms());
+        for pair in self.shared.keying.lock().unwrap().chunks(2) {
+            let [(true, on), (false, off)] = pair else { panic!("unpaired keying") };
+            assert_eq!(on / period, off / period, "transmission ran into the next period");
+        }
+    }
+}
+
+impl Drop for Simulation {
+    fn drop(&mut self) {
+        self.background = None;
+        let _ = fs::remove_dir_all(receiver::work_folder(&self.folder.join("log.adi")));
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn check_contacts(s: &Simulation, calls: &[&str], back_to_cq: bool) {
+    let mut last = None;
+    for _ in calls {
+        last = Some(s.wait(140, "logged contact", |e| match e {
+            Event::Log(mut l) if l.len() == 1 => l.pop(),
+            _ => None,
+        }));
+    }
+    if back_to_cq {
+        s.wait(60, "CQ again", |e| matches!(e, Event::Sending(Some(t)) if t == "CQ K1ABC FN42").then_some(()));
+        s.wait(20, "end of CQ", |e| matches!(e, Event::Sending(None)).then_some(()));
+        s.send(Command::Stop);
+    } else {
+        s.wait_problem(40, "Contact complete");
+    }
+    let count = s.shared.keying.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(2 * u64::from(s.mode.period_ms()) + 500));
+    assert_eq!(s.shared.keying.lock().unwrap().len(), count, "went on transmitting");
+    s.check_keying();
+    let decoded = s.shared.decoded.lock().unwrap();
+    println!("they decoded: {decoded:?}");
+    assert!(decoded.iter().all(|(_, dt)| dt.abs() < 0.15), "badly timed");
+    let ours = Logbook::new(s.folder.join("log.adi")).recent(9).unwrap();
+    let theirs = s.shared.their_log.lock().unwrap();
+    assert_eq!((ours.len(), theirs.len()), (calls.len(), calls.len()));
+    let (logged, adif) = s.sent_to_logger();
+    assert_eq!((logged.len(), adif.len()), (calls.len(), calls.len()), "messages to the logging program");
+    for call in calls {
+        let q = ours.iter().find(|q| q.call == *call).expect("in the log");
+        assert_eq!((q.grid.as_str(), q.freq_hz), ("EN37", DIAL_HZ + 1700));
+        let report = format!("{:+03}", q.report_sent.parse::<i32>().unwrap());
+        assert!(theirs.iter().any(|t| format!("{:+03}", t.report_received.unwrap()) == report), "{report} not in their log");
+        assert!(logged.iter().any(|m| m.contains(call)) && adif.iter().any(|m| m.contains(&format!("<call:{}>{call}", call.len()))), "{adif:?}");
+    }
+    s.send(Command::Resend(Box::new(last.unwrap())));
+    s.wait_problem(2, "Sent ");
+    let (logged, adif) = s.sent_to_logger();
+    assert_eq!((logged.len(), adif.len()), (1, 1), "sent again");
+    let commands = s.shared.commands.lock().unwrap();
+    assert!(commands.iter().any(|c| c == "transmit set dax=1") && commands.iter().any(|c| c.starts_with("stream remove")));
+}
+
+#[test]
+#[ignore = "takes about two minutes"]
+fn cq_is_answered() {
+    let s = Simulation::start("cq", Mode::Ft8, "W9XYZ", true, false, Faults::default());
+    s.send(Command::CallCq { first: true });
+    check_contacts(&s, &["W9XYZ"], true);
+}
+
+#[test]
+#[ignore = "takes about two minutes"]
+fn two_stations_answer_cq() {
+    let s = Simulation::start("two", Mode::Ft4, "W9XYZ N0AA", true, false, Faults::default());
+    s.send(Command::CallCq { first: true });
+    check_contacts(&s, &["W9XYZ", "N0AA"], true);
+}
+
+#[test]
+#[ignore = "takes about a minute"]
+fn answers_a_cq() {
+    let s = Simulation::start("answer", Mode::Ft4, "W9XYZ", false, true, Faults::default());
+    let (start_ms, heard) = s.wait(30, "CQ", |e| match e {
+        Event::Decodes { start_ms, list, .. } => list.iter().find(|d| d.message.starts_with("CQ W9XYZ")).map(|d| {
+            (start_ms, Heard { message: d.message.clone(), snr_db: d.snr_db, freq_hz: d.freq_hz, doubtful: false })
+        }),
+        _ => None,
+    });
+    s.send(Command::Answer { start_ms, heard });
+    check_contacts(&s, &["W9XYZ"], false);
+}
+
+#[test]
+#[ignore = "takes about a minute"]
+fn stops_at_once_and_when_closing() {
+    let mut s = Simulation::start("stop", Mode::Ft8, "W9XYZ", false, false, Faults::default());
+    s.send(Command::CallCq { first: now_ms() / 15_000 % 2 == 1 });
+    s.wait_sending(35);
+    thread::sleep(Duration::from_secs(2));
+    assert!(s.keyed());
+    let asked = Instant::now();
+    s.send(Command::Stop);
+    while s.keyed() {
+        assert!(asked.elapsed() < Duration::from_millis(200), "slow to stop");
+        thread::sleep(Duration::from_millis(1));
+    }
+    println!("stopped in {:?}", asked.elapsed());
+    s.wait(1, "end", |e| matches!(e, Event::Sending(None)).then_some(()));
+    // Close the program while it is transmitting.
+    s.send(Command::CallCq { first: now_ms() / 15_000 % 2 == 1 });
+    s.wait_sending(35);
+    thread::sleep(Duration::from_secs(1));
+    assert!(s.keyed());
+    s.background = None;
+    thread::sleep(Duration::from_millis(100));
+    s.check_keying();
+}
+
+#[test]
+#[ignore = "takes about a minute"]
+fn stops_on_high_swr() {
+    let s = Simulation::start("swr", Mode::Ft4, "W9XYZ", false, false, Faults { high_swr: true, ..Default::default() });
+    s.send(Command::CallCq { first: true });
+    s.wait_problem(20, "SWR is 5.0");
+    thread::sleep(Duration::from_secs(16)); // must not try again
+    s.check_keying();
+    assert_eq!(s.shared.keying.lock().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "takes about a minute"]
+fn stops_when_the_radio_will_not_transmit() {
+    let s = Simulation::start("refuse", Mode::Ft4, "W9XYZ", false, false, Faults { refuses_to_transmit: true, ..Default::default() });
+    s.send(Command::CallCq { first: true });
+    s.wait_problem(20, "did not transmit");
+    s.check_keying();
+    // Nor above the radio's transmit filter, or after changing band.
+    let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode: Mode::Ft4, ..Default::default() };
+    s.send(Command::Configure(Controls { settings, rx_hz: 1200, tx_hz: 2950 }));
+    s.send(Command::CallCq { first: true });
+    s.wait_problem(20, "filter ends at 3000");
+    s.send(Command::CallCq { first: true });
+    s.send(Command::Tune(7_047_500));
+    thread::sleep(Duration::from_secs(16));
+    assert_eq!(s.shared.keying.lock().unwrap().len(), 2);
+}
+
+/// Tells a copy of this test program which simulated radio to use.
+const RADIO: &str = "WORKSTATION_TEST_RADIO";
+const FAILURE: &str = "WORKSTATION_TEST_FAILURE";
+
+/// This test program run again, doing just one of its "tests".
+fn copy_of_self(test: &str, radio: SocketAddr) -> process::Command {
+    let mut c = process::Command::new(env::current_exe().unwrap());
+    c.args(["--exact", test, "--ignored", "--nocapture"]).env(RADIO, radio.to_string());
+    c
+}
+
+/// A guard for tests, where the program itself is the test runner.
+pub fn guard(radio: SocketAddr) -> std::io::Result<flex::Guard> {
+    flex::Guard::start_with(copy_of_self("simulation::guard_process", radio))
+}
+
+#[test]
+#[ignore = "not a test: started by the others"]
+fn guard_process() {
+    if let Ok(radio) = env::var(RADIO) {
+        flex::run_guard(radio.parse().unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "not a test: started by the others"]
+fn failing_program() {
+    let Ok(address) = env::var(RADIO) else { return };
+    let address = address.parse().unwrap();
+    let mut radio = flex::Radio::connect_to(address, 1).unwrap();
+    assert!(radio.set_transmit(true).is_err(), "keyed without a guard");
+    radio.set_guard(guard(address).unwrap());
+    radio.set_transmit(true).unwrap();
+    radio.poll_for(Duration::from_millis(3500)).unwrap(); // the guard must leave this alone
+    match env::var(FAILURE).unwrap().as_str() {
+        "crash" => process::abort(),
+        "freeze" => thread::sleep(Duration::from_secs(20)),
+        "finish" => {
+            radio.set_transmit(false).unwrap();
+            thread::sleep(Duration::from_secs(4));
+        }
+        // "terminal closed" and "kill" come from outside
+        _ => radio.poll_for(Duration::from_secs(20)).unwrap(),
+    }
+}
+
+#[test]
+#[ignore = "takes about ten seconds"]
+#[cfg(unix)]
+fn guard_unkeys_after_any_failure() {
+    use std::os::unix::process::CommandExt;
+    let run = |failure: &'static str| {
+        thread::spawn(move || {
+            let shared = Arc::new(Shared::default());
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = tcp.local_addr().unwrap();
+            let s = shared.clone();
+            thread::spawn(move || {
+                for c in tcp.incoming() {
+                    let s = s.clone();
+                    thread::spawn(move || serve(c.unwrap(), &s, Faults::default()));
+                }
+            });
+            let mut program = copy_of_self("simulation::failing_program", address);
+            let mut program = program.env(FAILURE, failure).process_group(0).spawn().unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            while !shared.keyed.load(SeqCst) {
+                assert!(Instant::now() < end, "{failure}: never keyed");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let keyed = Instant::now();
+            thread::sleep(Duration::from_millis(3400));
+            assert!(shared.keyed.load(SeqCst), "{failure}: unkeyed too soon");
+            let signal = |name: &str, whom: String| {
+                assert!(process::Command::new("kill").args([name, "--", &whom]).status().unwrap().success());
+            };
+            match failure {
+                // Closing a terminal signals the program's whole group, like Ctrl-C.
+                // (Ctrl-C itself is ignored by programs started in the background.)
+                "terminal closed" => signal("-TERM", format!("-{}", program.id())),
+                "kill" => signal("-KILL", program.id().to_string()),
+                _ => {}
+            }
+            while shared.keyed.load(SeqCst) {
+                assert!(keyed.elapsed() < Duration::from_secs(9), "{failure}: LEFT TRANSMITTING");
+                thread::sleep(Duration::from_millis(5));
+            }
+            println!("{failure}: unkeyed {:.2} s after keying", keyed.elapsed().as_secs_f32());
+            if failure == "finish" {
+                thread::sleep(Duration::from_secs(4));
+                let offs = shared.commands.lock().unwrap().iter().filter(|c| *c == "xmit 0").count();
+                assert_eq!(offs, 1, "the guard acted without need");
+            }
+            let _ = program.kill();
+            let _ = program.wait();
+        })
+    };
+    let all: Vec<_> = ["crash", "freeze", "terminal closed", "kill", "finish"].map(run).into();
+    all.into_iter().for_each(|t| t.join().unwrap());
+}

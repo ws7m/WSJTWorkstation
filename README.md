@@ -1,8 +1,8 @@
 # WSJTWorkstation
 
 A single-window FT8/FT4 workstation in Rust, using the WSJT-X decoders.
-See [PLAN.md](PLAN.md). The app receives and decodes FT8 and FT4; it does not
-transmit yet.
+See [PLAN.md](PLAN.md). The app makes FT8 and FT4 contacts one at a time and
+logs them. Transmitting is new: try it into a dummy load first.
 
 ## Layout
 
@@ -11,6 +11,7 @@ transmit yet.
 | `decoder/wsjtx` | Unmodified WSJT-X decoder sources |
 | `decoder/helper` | Small program that runs them |
 | `crates/app` | The application |
+| `crates/qso` | Reads messages and decides what to send next |
 | `crates/modem` | Runs the helper; turns messages into transmit audio |
 | `crates/flex` | FlexRadio control and audio |
 | `crates/logging` | ADIF, WSJT-X compatible UDP messages, PSK Reporter |
@@ -29,7 +30,22 @@ Needs Rust, plus `brew install gcc cmake fftw boost`.
 
 If a Flex program such as SmartSDR or AetherSDR is open, the app uses the slice that
 has a DAX channel. If none is open, it makes its own slice. Settings are kept in
-`~/Library/Application Support/Workstation/settings.txt`.
+`~/Library/Application Support/Workstation/settings.txt`, and every contact in
+`log.adi` in the same folder.
+
+- Click a decode or the waterfall to receive there; right-click the waterfall to
+  transmit there.
+- Double-click a station to call it, or press Call CQ to work everyone who answers.
+  Callers wait in a queue; when it is empty the app calls CQ again, until you stop it.
+  Stay at the radio: calling CQ has no time limit.
+- **STOP TX or Esc stops transmitting at once.** Transmitting also stops when SWR
+  stays above 3 and when the band or frequency changes. After calling a station from
+  the list, it stops when the contact ends or after 6 unanswered calls.
+- To send contacts to a logging program such as MacLoggerDX, enter its address in
+  Settings, or your network's broadcast address.
+- A separate guard process stops the radio if the app crashes or freezes. It cannot
+  help if the computer loses power or its network, so also set a transmit timeout
+  in the radio.
 
 ## Checks
 
@@ -59,6 +75,10 @@ Check the transmit settings, without transmitting:
 **Transmits:** sends a 5-second test signal through DAX. Use a dummy load:
 
     cargo run --release -p flex --example transmit_test -- --dummy-load-connected
+
+Make full contacts with a simulated radio and station (two minutes, nothing on the air):
+
+    cargo test --release -p workstation -- --ignored
 
 ## License
 

@@ -3,11 +3,14 @@
 //!
 //!   transmit_test                          check settings and audio selection
 //!   transmit_test --dummy-load-connected   transmit
+//!   transmit_test --dummy-load-connected --crash
+//!       transmit, crash after one second, and see whether the guard stops the radio
 use std::collections::HashMap;
+use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{env, io};
 
-use flex::{DAX_RATE, FRAMES_PER_PACKET, Radio, audio_packet, parse_meters};
+use flex::{DAX_RATE, FRAMES_PER_PACKET, Guard, Radio, audio_packet, parse_meters};
 
 /// Refuse to run above this power setting.
 const MAX_POWER: u32 = 10;
@@ -27,7 +30,43 @@ impl Drop for Keyed<'_> {
     }
 }
 
+/// Run a copy of this program that crashes while transmitting, then watch the radio.
+fn crash_test() -> io::Result<()> {
+    let status = Command::new(env::current_exe()?).args(["--dummy-load-connected", "--crash-now"]).status()?;
+    let crashed = Instant::now();
+    let mut radio = Radio::find()?;
+    if status.code().is_some() {
+        radio.set_transmit(false)?;
+        return Err(io::Error::other("the copy stopped before the crash, so this shows nothing"));
+    }
+    let transmitting = |r: &Radio| r.state.interlock.get("state").is_some_and(|s| s == "TRANSMITTING");
+    println!("the copy crashed; watching the radio");
+    while transmitting(&radio) && crashed.elapsed() < Duration::from_secs(5) {
+        radio.poll(Duration::from_millis(50))?;
+    }
+    if transmitting(&radio) {
+        println!("RESULT: STILL TRANSMITTING 5 seconds after the crash. Turning it off now.");
+        for _ in 0..3 {
+            let _ = radio.set_transmit(false);
+            radio.poll_for(Duration::from_millis(500))?;
+            if !transmitting(&radio) {
+                println!("transmitter off");
+                return Ok(());
+            }
+        }
+        println!("COULD NOT UNKEY, STOP THE RADIO BY HAND");
+    } else {
+        println!("RESULT: the radio was stopped within {:.1} seconds", crashed.elapsed().as_secs_f32());
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    flex::run_if_guard();
+    let has = |flag: &str| env::args().any(|a| a == flag);
+    if has("--dummy-load-connected") && has("--crash") {
+        return crash_test();
+    }
     let refuse = |why: String| Err(io::Error::other(why));
     let mut radio = Radio::find()?;
     let find_slice = |r: &Radio| r.state.slices.values().find(|s| s.is_on("tx")).cloned();
@@ -50,7 +89,7 @@ fn main() -> io::Result<()> {
     }
     let stream = radio.start_transmit_audio()?;
     println!("the radio selected our transmit audio");
-    if env::args().nth(1).as_deref() != Some("--dummy-load-connected") {
+    if !has("--dummy-load-connected") {
         println!("Settings are fine. Nothing was transmitted.");
         println!("To transmit for {SECONDS} seconds, connect a dummy load and add --dummy-load-connected");
         return Ok(());
@@ -65,6 +104,7 @@ fn main() -> io::Result<()> {
 
     let step = std::f32::consts::TAU / DAX_RATE as f32;
     let packets = SECONDS * u64::from(DAX_RATE) / FRAMES_PER_PACKET as u64;
+    radio.set_guard(Guard::start(radio.address())?);
     println!("transmitting for {SECONDS} seconds");
     let keyed = Keyed(&mut radio);
     keyed.0.set_transmit(true)?;
@@ -78,6 +118,14 @@ fn main() -> io::Result<()> {
             .collect();
         socket.send(&audio_packet(stream, (n % 16) as u8, &samples))?;
         let due = Duration::from_secs_f64((n + 1) as f64 * FRAMES_PER_PACKET as f64 / f64::from(DAX_RATE));
+        if n % 100 == 99 {
+            keyed.0.poll(Duration::from_millis(1))?; // tells the guard we are alive
+        }
+        if has("--crash-now") && n == u64::from(DAX_RATE) / FRAMES_PER_PACKET as u64 {
+            keyed.0.poll(Duration::from_millis(1))?;
+            println!("radio state: {}, crashing now", keyed.0.state.interlock.get("state").map_or("unknown", String::as_str));
+            std::process::abort();
+        }
         if n == packets / 2 {
             keyed.0.poll(Duration::from_millis(1))?;
             println!("radio state: {}", keyed.0.state.interlock.get("state").map_or("unknown", String::as_str));

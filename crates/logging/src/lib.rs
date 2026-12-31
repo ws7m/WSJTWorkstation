@@ -1,9 +1,11 @@
 //! ADIF records and WSJT-X compatible UDP log messages.
 
+mod logbook;
 mod pskreporter;
 mod time;
 mod udp;
 
+pub use logbook::Logbook;
 pub use pskreporter::{PskReporter, Reporter, Spot};
 pub use time::Utc;
 pub use udp::{Broadcaster, PORT};

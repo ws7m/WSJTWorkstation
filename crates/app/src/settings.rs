@@ -13,6 +13,11 @@ pub struct Settings {
     pub radio_ip: String,
     pub antenna: String,
     pub psk_reporter: bool,
+    /// Where to send log messages: a computer, or a network's broadcast
+    /// address. Empty means do not send.
+    pub log_address: String,
+    /// Power to set when we run the radio ourselves, 0 to 100.
+    pub power: u32,
     pub mode: Mode,
     pub waterfall_height: f32,
     /// How the Flex recognizes us when no other program is open.
@@ -27,6 +32,8 @@ impl Default for Settings {
             radio_ip: String::new(),
             antenna: String::new(),
             psk_reporter: false,
+            log_address: String::new(),
+            power: 10,
             mode: Mode::Ft8,
             waterfall_height: 120.0,
             flex_client_id: String::new(),
@@ -34,7 +41,8 @@ impl Default for Settings {
     }
 }
 
-fn file() -> Option<PathBuf> {
+/// Our folder for settings and the log.
+pub fn folder() -> Option<PathBuf> {
     let home = || env::var_os("HOME").map(PathBuf::from);
     let folder = if cfg!(target_os = "macos") {
         home()?.join("Library/Application Support")
@@ -43,7 +51,11 @@ fn file() -> Option<PathBuf> {
     } else {
         env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(home()?.join(".config")))?
     };
-    Some(folder.join("Workstation").join("settings.txt"))
+    Some(folder.join("Workstation"))
+}
+
+fn file() -> Option<PathBuf> {
+    Some(folder()?.join("settings.txt"))
 }
 
 impl Settings {
@@ -63,9 +75,9 @@ impl Settings {
     fn text(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!(
-            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npsk_reporter = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
+            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
             clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna),
-            self.psk_reporter, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
+            self.psk_reporter, clean(&self.log_address), self.power, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
         )
     }
 
@@ -79,6 +91,8 @@ impl Settings {
                 "radio_ip" => s.radio_ip = value.into(),
                 "antenna" => s.antenna = value.into(),
                 "psk_reporter" => s.psk_reporter = value == "true",
+                "log_address" => s.log_address = value.into(),
+                "power" => s.power = value.parse().unwrap_or(10).min(100),
                 "mode" if value == "FT4" => s.mode = Mode::Ft4,
                 "waterfall_height" => s.waterfall_height = value.parse().unwrap_or(120f32).clamp(60.0, 400.0),
                 "flex_client_id" => s.flex_client_id = value.into(),
@@ -114,6 +128,8 @@ mod tests {
             grid: "FN42ab".into(),
             antenna: "Dipole = 10 m up".into(),
             psk_reporter: true,
+            log_address: "192.168.1.255".into(),
+            power: 25,
             mode: Mode::Ft4,
             waterfall_height: 150.0,
             ..Default::default()

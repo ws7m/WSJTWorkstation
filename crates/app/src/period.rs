@@ -37,6 +37,11 @@ impl Periods {
         }
     }
 
+    /// Ignore the rest of this period, because we are transmitting in it.
+    pub fn skip(&mut self) {
+        self.skip = true;
+    }
+
     fn length(&self) -> u64 {
         u64::from(self.mode.period_ms())
     }

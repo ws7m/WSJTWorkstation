@@ -24,6 +24,25 @@ impl Utc {
         self.0.rem_euclid(DAY_MS) as u32
     }
 
+    /// Read yyyymmdd and hhmmss or hhmm.
+    pub fn parse(date: &str, time: &str) -> Option<Utc> {
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if date.len() != 8 || !matches!(time.len(), 4 | 6) || !digits(date) || !digits(time) {
+            return None;
+        }
+        let n = |s: &str| s.parse::<i64>().unwrap_or(0);
+        let (y, m, d) = (n(&date[..4]), n(&date[4..6]), n(&date[6..]));
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            return None;
+        }
+        let y = if m <= 2 { y - 1 } else { y };
+        let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+        let yoe = y.rem_euclid(400);
+        let days = y.div_euclid(400) * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+        let seconds = n(&time[..2]) * 3600 + n(&time[2..4]) * 60 + if time.len() == 6 { n(&time[4..]) } else { 0 };
+        Some(Utc(days * DAY_MS + seconds * 1000))
+    }
+
     /// yyyymmdd
     pub fn date(self) -> String {
         // Count days in 400-year cycles that start on 1 March, so leap days come last.
@@ -60,6 +79,7 @@ mod tests {
         ] {
             let t = Utc::from_unix_ms(secs * 1000);
             assert_eq!((t.date().as_str(), t.time().as_str()), (date, time));
+            assert_eq!(Utc::parse(date, time), Some(t));
         }
         assert_eq!(Utc::from_unix_ms(0).julian_day(), 2_440_588);
     }

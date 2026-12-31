@@ -3,10 +3,11 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
+use crate::AUDIO_PORT;
+use crate::guard::Guard;
 use socket2::{Domain, Protocol, Socket, Type};
 
 const COMMAND_PORT: u16 = 4992;
-const AUDIO_PORT: u16 = 4991;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Split "a=1 b=2" into a map. Words without "=" are skipped.
@@ -105,7 +106,20 @@ pub struct Radio {
     audio: AudioSocket,
     pending: Vec<u8>,
     sequence: u32,
+    /// We asked the radio to transmit and have not confirmed that it stopped.
+    keyed: bool,
+    guard: Option<Guard>,
+    address: SocketAddr,
     pub state: State,
+}
+
+impl Drop for Radio {
+    /// Last resort: never leave the radio transmitting.
+    fn drop(&mut self) {
+        if self.keyed {
+            let _ = self.tcp.write_all(b"C999999|xmit 0\n");
+        }
+    }
 }
 
 /// What the radio has told us about itself.
@@ -148,14 +162,23 @@ impl Radio {
     }
 
     pub fn connect(ip: IpAddr) -> io::Result<Radio> {
-        let tcp = TcpStream::connect_timeout(&SocketAddr::new(ip, COMMAND_PORT), REPLY_TIMEOUT)?;
+        Radio::connect_to(SocketAddr::new(ip, COMMAND_PORT), AUDIO_PORT)
+    }
+
+    /// Connect to a command address and audio port, for simulated radios.
+    pub fn connect_to(address: SocketAddr, audio_port: u16) -> io::Result<Radio> {
+        let ip = address.ip();
+        let tcp = TcpStream::connect_timeout(&address, REPLY_TIMEOUT)?;
         tcp.set_nodelay(true)?;
         let udp = UdpSocket::bind(("0.0.0.0", 0))?;
         let mut radio = Radio {
             tcp,
-            audio: AudioSocket { udp, radio: SocketAddr::new(ip, AUDIO_PORT) },
+            audio: AudioSocket { udp, radio: SocketAddr::new(ip, audio_port) },
             pending: Vec::new(),
             sequence: 0,
+            keyed: false,
+            guard: None,
+            address,
             state: State::default(),
         };
         let end = Instant::now() + REPLY_TIMEOUT;
@@ -204,7 +227,13 @@ impl Radio {
     }
 
     /// Read whatever has arrived, update our state, and return the lines.
+    /// While transmitting, call this at least every second.
     pub fn poll(&mut self, wait: Duration) -> io::Result<Vec<String>> {
+        if self.keyed
+            && let Some(g) = &mut self.guard
+        {
+            g.beat()?;
+        }
         self.tcp.set_read_timeout(Some(wait))?;
         let mut buf = [0u8; 16_384];
         match self.tcp.read(&mut buf) {
@@ -299,10 +328,29 @@ impl Radio {
         // audio from the selected one, and a new stream starts unselected.
         self.command(&format!("stream set 0x{id:08X} tx=1"))?;
         self.poll_for(Duration::from_millis(300))?;
-        if self.state.streams.get(&id).and_then(|s| s.get("tx")).is_none_or(|v| v != "1") {
+        if !self.transmit_audio_selected(id) {
             return Err(io::Error::other("the radio did not select our transmit audio"));
         }
         Ok(id)
+    }
+
+    /// Is this the stream the radio transmits? Another program can take over.
+    pub fn transmit_audio_selected(&self, id: u32) -> bool {
+        self.state.streams.get(&id).and_then(|s| s.get("tx")).is_some_and(|v| v == "1")
+    }
+
+    /// End a stream we started.
+    pub fn end_stream(&mut self, id: u32) -> io::Result<()> {
+        self.state.streams.remove(&id);
+        self.command(&format!("stream remove 0x{id:08X}")).map(drop)
+    }
+
+    /// Change a transmit setting, such as "rfpower".
+    pub fn set_transmit_option(&mut self, key: &str, value: &str) -> io::Result<()> {
+        self.command(&format!("transmit set {key}={value}"))?;
+        // The radio does not report our own changes back to us.
+        self.state.transmit.insert(key.into(), value.into());
+        Ok(())
     }
 
     /// Start receiving meter readings, and return the transmitter's meters by
@@ -315,7 +363,37 @@ impl Radio {
 
     /// Key or unkey the transmitter.
     pub fn set_transmit(&mut self, on: bool) -> io::Result<()> {
-        self.command(if on { "xmit 1" } else { "xmit 0" }).map(drop)
+        if on {
+            let guard = self.guard.as_mut().ok_or_else(|| io::Error::other("no transmit guard is running"))?;
+            guard.arm()?;
+            self.keyed = true; // even if the reply gets lost
+            return self.command("xmit 1").map(drop);
+        }
+        self.command("xmit 0")?;
+        self.keyed = false;
+        if let Some(g) = &mut self.guard {
+            g.disarm();
+        }
+        Ok(())
+    }
+
+    /// Set the guard that unkeys the radio if this program fails. Without one,
+    /// transmitting is refused.
+    pub fn set_guard(&mut self, guard: Guard) {
+        self.guard = Some(guard);
+    }
+
+    pub fn has_guard(&mut self) -> bool {
+        self.guard.as_mut().is_some_and(Guard::is_running)
+    }
+
+    /// The radio's command address.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn keyed(&self) -> bool {
+        self.keyed
     }
 
     /// Socket for audio packets to and from the radio.

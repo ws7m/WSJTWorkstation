@@ -1,6 +1,6 @@
 # WSJTWorkstation: Analysis and Plan
 
-Status, 2026-12-31: stage 1 is complete ([results](#stage-1-results)); a first version of stage 2 runs; stage 3 is in progress.
+Status, 2026-12-31: stage 1 is complete ([results](#stage-1-results)); a first version of stage 2 runs; stages 3 and 4 have made contacts on the air.
 
 Based on reading the WSJT-X 3.0.2 source (commit `967c85a61`) and its bundled user guide, the FlexRadio API wiki, the mfsk-core project pages, and FCC Part 97. Paths such as `lib/ft8/foxgen.f90` refer to the WSJT-X repository.
 
@@ -221,6 +221,24 @@ Safety rules:
 - **Working on the live radio:** with or without another radio program open: main window, waterfall with callsign labels, FT8 decoding, following the slice frequency.
 - **Written, not yet used on the radio:** the band menu, FT4, sending to PSK Reporter. Its packets match WSJT-X's byte for byte.
 - PSK Reporter is off until switched on in Settings, because it publishes the station's callsign and location.
+
+## Stage 3 progress
+
+- **Tested on a simulated radio, in real time:** complete FT8 and FT4 contacts in both directions with matching logs on both sides; STOP; closing while transmitting; high SWR; a radio that refuses to transmit; the transmit filter limit; changing band.
+- **The Flex keeps transmitting if the program crashes** (operator's test: still keyed after 5 s; the radio's own transmit timeout is off). So a separate guard process unkeys it: about 0.5 s after a crash, kill or Ctrl-C, and 3 s after a freeze, on the simulated radio. On the real radio the operator reported it stopped within 1 s of a crash (2026-12-31, exact output not seen); a freeze has only been tried on the simulated radio. The radio code refuses to transmit without a guard.
+- **The guard cannot help** if the computer loses power, sleeps, or loses its network. Only a transmit timeout in the radio covers that.
+- **First contact with the app on the real radio:** made by the operator with Call CQ (2026-12-31). It was logged to the file but not sent to MacLoggerDX, because no logging address had been set. The window now says so in red. With the address set, Resend delivered it to MacLoggerDX.
+- **To do:** turn on the radio's transmit timeout, and check that MacLoggerDX logs a new contact without Resend.
+- **Not written yet:** WSJT-X status and decode messages for MacLoggerDX's spots.
+- After calling a station from the list, transmitting switches off when the contact ends, as in WSJT-X.
+
+## Stage 4 progress
+
+- **Works on the air:** six contacts logged in about nine minutes of automatic CQ (2026-12-31, operator present).
+- **How it works:** callers wait in a queue and are worked in the order they called; then CQ resumes in the same periods. On the simulated radio, two stations answering at once were both worked and logged.
+- **Retry limits:** 6 calls to a station that does not reply, or 3 while others wait. A waiting caller is dropped after 3 minutes unheard, or on being heard working someone else.
+- **Duplicates:** a station that calls again on the same band is answered but not logged twice. One that missed our RR73 is sent it again.
+- **No time limit on CQ:** the operator's decision (2026-12-31), as they are always at the computer. STOP TX, high SWR, a radio fault, a lost connection, and changing band all end CQ mode.
 
 ## Decisions (2026-12-31)
 
