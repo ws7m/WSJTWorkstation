@@ -1,0 +1,130 @@
+//! Settings, kept in a small text file of "name = value" lines.
+
+use std::path::PathBuf;
+use std::{env, fs, io};
+
+use modem::Mode;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub call: String,
+    pub grid: String,
+    /// Radio address; empty means find it on the network.
+    pub radio_ip: String,
+    pub antenna: String,
+    pub psk_reporter: bool,
+    pub mode: Mode,
+    pub waterfall_height: f32,
+    /// How the Flex recognizes us when no other program is open.
+    pub flex_client_id: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            call: String::new(),
+            grid: String::new(),
+            radio_ip: String::new(),
+            antenna: String::new(),
+            psk_reporter: false,
+            mode: Mode::Ft8,
+            waterfall_height: 120.0,
+            flex_client_id: String::new(),
+        }
+    }
+}
+
+fn file() -> Option<PathBuf> {
+    let home = || env::var_os("HOME").map(PathBuf::from);
+    let folder = if cfg!(target_os = "macos") {
+        home()?.join("Library/Application Support")
+    } else if cfg!(windows) {
+        PathBuf::from(env::var_os("APPDATA")?)
+    } else {
+        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(home()?.join(".config")))?
+    };
+    Some(folder.join("Workstation").join("settings.txt"))
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        file().and_then(|f| fs::read_to_string(f).ok()).map_or_else(Settings::default, |t| Settings::parse(&t))
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let file = file().ok_or_else(|| io::Error::other("no settings folder"))?;
+        fs::create_dir_all(file.parent().expect("has a folder"))?;
+        // Write a new file first, so a failure cannot leave half a file.
+        let new = file.with_extension("new");
+        fs::write(&new, self.text())?;
+        fs::rename(new, file)
+    }
+
+    fn text(&self) -> String {
+        let clean = |s: &str| s.replace(['\n', '\r'], " ");
+        format!(
+            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npsk_reporter = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
+            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna),
+            self.psk_reporter, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
+        )
+    }
+
+    fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
+        for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
+            let value = value.trim();
+            match name.trim() {
+                "call" => s.call = value.into(),
+                "grid" => s.grid = value.into(),
+                "radio_ip" => s.radio_ip = value.into(),
+                "antenna" => s.antenna = value.into(),
+                "psk_reporter" => s.psk_reporter = value == "true",
+                "mode" if value == "FT4" => s.mode = Mode::Ft4,
+                "waterfall_height" => s.waterfall_height = value.parse().unwrap_or(120f32).clamp(60.0, 400.0),
+                "flex_client_id" => s.flex_client_id = value.into(),
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+pub fn valid_call(c: &str) -> bool {
+    (3..=11).contains(&c.len())
+        && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'/')
+        && c.bytes().any(|b| b.is_ascii_digit())
+}
+
+pub fn valid_grid(g: &str) -> bool {
+    let b = g.as_bytes();
+    matches!(b.len(), 4 | 6)
+        && b[..2].iter().all(|c| (b'A'..=b'R').contains(c))
+        && b[2..4].iter().all(u8::is_ascii_digit)
+        && b[4..].iter().all(|c| (b'a'..=b'x').contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn survives_saving() {
+        let s = Settings {
+            call: "K1ABC".into(),
+            grid: "FN42ab".into(),
+            antenna: "Dipole = 10 m up".into(),
+            psk_reporter: true,
+            mode: Mode::Ft4,
+            waterfall_height: 150.0,
+            ..Default::default()
+        };
+        assert_eq!(Settings::parse(&s.text()), s);
+        assert_eq!(Settings::parse("junk\ncall="), Settings::default());
+    }
+
+    #[test]
+    fn checks_call_and_grid() {
+        assert!(valid_call("K1ABC") && valid_call("VP2E/K1ABC") && !valid_call("K1 ABC") && !valid_call("ABC"));
+        assert!(valid_grid("FN42") && valid_grid("FN42ab") && !valid_grid("ZZ42") && !valid_grid("FN4"));
+    }
+}

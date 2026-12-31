@@ -1,0 +1,13 @@
+[package]
+name = "flex"
+description = "FlexRadio network control and DAX audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+modem = { path = "../modem" }
+
+[dependencies]
+socket2 = { version = "0.5.10", features = ["all"] }

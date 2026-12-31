@@ -1,0 +1,109 @@
+//! TRANSMITS. Sends one 5-second two-tone test signal through DAX.
+//! Use a dummy load. The slice, mode and power must already be set in SmartSDR.
+//!
+//!   transmit_test                          check settings and audio selection
+//!   transmit_test --dummy-load-connected   transmit
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use std::{env, io};
+
+use flex::{DAX_RATE, FRAMES_PER_PACKET, Radio, audio_packet, parse_meters};
+
+/// Refuse to run above this power setting.
+const MAX_POWER: u32 = 10;
+const SECONDS: u64 = 5;
+
+/// Unkeys the radio however the program leaves this scope.
+struct Keyed<'a>(&'a mut Radio);
+
+impl Drop for Keyed<'_> {
+    fn drop(&mut self) {
+        for _ in 0..3 {
+            match self.0.set_transmit(false) {
+                Ok(()) => return println!("transmitter off"),
+                Err(e) => eprintln!("COULD NOT UNKEY, STOP THE RADIO BY HAND: {e}"),
+            }
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    let refuse = |why: String| Err(io::Error::other(why));
+    let mut radio = Radio::find()?;
+    let find_slice = |r: &Radio| r.state.slices.values().find(|s| s.is_on("tx")).cloned();
+    let slice = find_slice(&radio).ok_or_else(|| io::Error::other("no transmit slice"))?;
+    // Join the program that owns the slice, to see and use its transmit settings.
+    radio.join(slice.get("client_handle"))?;
+    let slice = find_slice(&radio).ok_or_else(|| io::Error::other("no transmit slice"))?;
+    let setting = |key: &str| radio.state.transmit.get(key).cloned().unwrap_or("unknown".into());
+    let power = setting("rfpower");
+    println!("{} MHz {} on {}, RF power {power}, transmit DAX {}", slice.get("RF_frequency"), slice.get("mode"),
+        slice.get("txant"), setting("dax"));
+    if slice.get("mode") != "DIGU" {
+        return refuse("set the slice to DIGU first".into());
+    }
+    if power.parse::<u32>().map_or(true, |p| p > MAX_POWER) {
+        return refuse(format!("the radio reports RF power {power}; set it to {MAX_POWER} or less first"));
+    }
+    if setting("dax") != "1" {
+        return refuse("turn on DAX for transmit first".into());
+    }
+    let stream = radio.start_transmit_audio()?;
+    println!("the radio selected our transmit audio");
+    if env::args().nth(1).as_deref() != Some("--dummy-load-connected") {
+        println!("Settings are fine. Nothing was transmitted.");
+        println!("To transmit for {SECONDS} seconds, connect a dummy load and add --dummy-load-connected");
+        return Ok(());
+    }
+    if power == "0" {
+        println!("note: power is 0, so expect no output; 1 to {MAX_POWER} gives a visible signal");
+    }
+    let meters = radio.start_transmit_meters()?;
+    let mut peaks: HashMap<String, f32> = HashMap::new();
+    let mut buf = [0u8; 9000];
+    let socket = radio.audio_socket()?;
+
+    let step = std::f32::consts::TAU / DAX_RATE as f32;
+    let packets = SECONDS * u64::from(DAX_RATE) / FRAMES_PER_PACKET as u64;
+    println!("transmitting for {SECONDS} seconds");
+    let keyed = Keyed(&mut radio);
+    keyed.0.set_transmit(true)?;
+    let start = Instant::now();
+    for n in 0..packets {
+        let samples: Vec<f32> = (0..FRAMES_PER_PACKET as u64)
+            .map(|i| {
+                let t = ((n * FRAMES_PER_PACKET as u64 + i) % u64::from(DAX_RATE)) as f32;
+                0.25 * ((1000.0 * step * t).sin() + (1060.0 * step * t).sin())
+            })
+            .collect();
+        socket.send(&audio_packet(stream, (n % 16) as u8, &samples))?;
+        let due = Duration::from_secs_f64((n + 1) as f64 * FRAMES_PER_PACKET as f64 / f64::from(DAX_RATE));
+        if n == packets / 2 {
+            keyed.0.poll(Duration::from_millis(1))?;
+            println!("radio state: {}", keyed.0.state.interlock.get("state").map_or("unknown", String::as_str));
+        }
+        // Read meters until the next packet is due.
+        while let Some(left) = due.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) {
+            let size = match socket.receive(&mut buf, left) {
+                Ok(size) => size,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                Err(e) => return Err(e),
+            };
+            for (id, value) in parse_meters(&buf[..size]).unwrap_or_default() {
+                if let Some(name) = meters.get(&id) {
+                    let peak = peaks.entry(name.clone()).or_insert(value);
+                    *peak = peak.max(value);
+                }
+            }
+        }
+    }
+    drop(keyed);
+    println!("highest meter readings while transmitting:");
+    for (name, what) in [("SC_MIC", "audio in"), ("ALC", "after ALC"), ("GAIN", "after gain")] {
+        println!("  {what:<12} {}", peaks.get(name).map_or("none".into(), |v| format!("{v:.1} dBFS")));
+    }
+    let watts = peaks.get("FWDPWR").map(|dbm| 10f32.powf((dbm - 30.0) / 10.0));
+    println!("  {:<12} {}", "power", watts.map_or("none".into(), |w| format!("{w:.2} W")));
+    println!("  {:<12} {}", "SWR", peaks.get("SWR").map_or("none".into(), |v| format!("{v:.2}")));
+    Ok(())
+}

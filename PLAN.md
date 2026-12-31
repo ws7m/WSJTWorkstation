@@ -1,8 +1,8 @@
 # WSJTWorkstation: Analysis and Plan
 
-Status: draft, 2026-12-31. Planning only; no code exists yet.
+Status, 2026-12-31: stage 1 has two operator checks left ([results](#stage-1-results)); a first version of stage 2 runs.
 
-Based on reading the WSJT-X 3.0.2 source (commit `967c85a61`) and its bundled user guide, the FlexRadio API wiki, the mfsk-core project pages, and FCC Part 97. Nothing has been built or tested. Paths such as `lib/ft8/foxgen.f90` refer to the WSJT-X repository.
+Based on reading the WSJT-X 3.0.2 source (commit `967c85a61`) and its bundled user guide, the FlexRadio API wiki, the mfsk-core project pages, and FCC Part 97. Paths such as `lib/ft8/foxgen.f90` refer to the WSJT-X repository.
 
 ## Goal
 
@@ -142,7 +142,10 @@ Everything needed to operate is in one window. WSJT-X's separate waterfall windo
 ## Flex 6600
 
 - Connect directly over the network: commands on TCP 4992, audio as VITA-49 streams (`stream create type=dax_rx` / `type=dax_tx`).
-- **To confirm on the radio:** the DAX audio packet format, which the [wiki pages](https://github.com/flexradio/smartsdr-api-docs/wiki/TCPIP-stream) read so far do not give, and the discovery port, which they state inconsistently.
+- **Confirmed on the radio (receive):** discovery is on UDP 4992. DAX audio is 24 kHz stereo 32-bit floating point, 128 sample pairs per packet, sent from the radio's UDP port 4993.
+- **Transmit settings belong to a session:** power and similar settings are only correct after joining the session of the program that owns the slice (`client bind`). Before that, the radio reports unrelated values.
+- **Transmit audio must be selected:** each program has its own DAX transmit stream, and the radio only uses the one selected with `stream set <id> tx=1`. A new stream starts unselected.
+- **Confirmed on the radio (transmit):** audio goes to UDP port 4991 in the same packet format.
 - **Fallback:** Flex's DAX virtual audio plus CAT.
 - **Without SmartSDR open:** the workstation goal means the app should be able to set up and run the radio by itself. Confirm this in stage 1, along with sharing the radio when SmartSDR is open.
 
@@ -151,7 +154,7 @@ Everything needed to operate is in one window. WSJT-X's separate waterfall windo
 - **Radio power:** the Flex API sets transmit power and tune power (`transmit set rfpower=` and `tunepower=`, each 0-100) and can store them per band.
 - **PGXL amplifier:** operate/standby through the Flex API (`amplifier set <handle> operate=0|1`), or directly over the network on TCP port 9008.
 - **TGXL tuner:** directly over the network on TCP port 9010. Third-party projects use commands for autotune, bypass, operate and antenna selection.
-- **To confirm:** the ports and TGXL commands come from [community projects](https://github.com/sm6srw/node-red-contrib-tuner-genius). Get 4O3A's official API documents and test on the real units.
+- **Starting point:** the owner's own [Genius Control](https://github.com/ws7m/pgxl_tgxl_utility) already controls the TGXL, PGXL and Flex, and documents the ports, commands and quirks. Port its protocol code to Rust.
 - **Home and away:** amp and tuner are optional devices tied to a station profile, such as "Home" or "Portable". Each profile also holds its own radio, grid locator, power limits and UDP address, since away from home a different radio is used on site. When the amp or tuner is not reachable, its panel is hidden and everything else works normally.
 - **No remote operation:** the home radio, amp and tuner are controlled only from the home network.
 - **No internet needed:** decoding, QSOs and logging must all work offline. QSOs can be sent to MacLoggerDX later with "resend QSO".
@@ -197,6 +200,27 @@ Safety rules:
 9. **Windows and Linux releases:** packaging, including the Fortran helper programs, and testing on real machines. Build the helpers on Windows and Linux early to catch problems.
 10. **Later, as wanted:** contest modes, Fox/Hound, FST4, Q65, MSK144, then the older modes.
 
+## Stage 1 results
+
+| Check | Result |
+|---|---|
+| FT8/FT4 decodes against `jt9` | Identical, line for line: 2 real and 40 simulated recordings, 707 decodes |
+| WSPR decodes against `wsprd` | Identical on the one sample recording |
+| Transmit audio against WSJT-X | Same waveform: correlation 1.0000 (FT8), 0.9999 (FT4) |
+| FT8 speed | Final pass took at most 1.1 s on crowded simulated bands |
+| Flex receive audio | Works alongside another program: 24 kHz, no packets lost in 5 s |
+| Log messages | Read correctly by WSJT-X's own UDP receiver on the same computer |
+| Live FT8 decoding from the Flex | Works: 115 decodes in two periods on 20 m |
+| Flex transmit | Works: keys, sends audio, makes power, unkeys (operator's test, 5 s, power set to 10 or less) |
+| MacLoggerDX over the network | **To do:** needs the operator, since it adds a test contact |
+| Running the Flex with no other program open | **To do:** `receive own-session` is written; needs AetherSDR closed |
+
+## Stage 2 progress
+
+- **Working on the live radio:** main window, waterfall with callsign labels, FT8 decoding, following the slice frequency.
+- **Written, not yet used on the radio:** band changes from the app, FT4, running with no other radio program open, sending to PSK Reporter. Its packets match WSJT-X's byte for byte.
+- PSK Reporter is off until switched on in Settings, because it publishes the station's callsign and location.
+
 ## Decisions (2026-12-31)
 
 1. Icom radios: IC-7300 and the new IC-7110.
@@ -212,4 +236,5 @@ Safety rules:
 ## Still open
 
 1. A name without "WSJT", needed before sharing copies.
-2. SmartSDR version on the Flex 6600, and whether SmartSDR will be open at the same time.
+2. Whether another program, such as AetherSDR or SmartSDR, will normally be open too. The radio runs firmware 4.3.19.
+3. The GitHub repository is public. Keep it so, or make it private and invite friends?
