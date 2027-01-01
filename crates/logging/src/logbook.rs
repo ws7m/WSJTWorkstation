@@ -1,6 +1,6 @@
 //! The ADIF log file, which is the lasting record of every contact.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -41,6 +41,11 @@ impl Logbook {
         let mut all: Vec<Qso> = parse_adif(&bytes).iter().filter_map(from_fields).collect();
         Ok(all.split_off(all.len().saturating_sub(count)))
     }
+}
+
+/// The stations worked since a time, each as its callsign and the band.
+pub fn worked_since(log: &[Qso], since: Utc) -> HashSet<(&str, &str)> {
+    log.iter().filter(|q| q.end >= since).map(|q| (q.call.as_str(), q.band.as_str())).collect()
 }
 
 /// Split ADIF into records of lower-case field names and their values.
@@ -119,6 +124,10 @@ mod tests {
         let all = book.recent(5).unwrap();
         assert_eq!((all.len(), all[0].mode.as_str(), &all[1]), (2, "FT4", &q));
         assert_eq!(book.recent(1).unwrap(), [q]);
+        let worked = worked_since(&all, Utc::from_unix_ms(951_782_460_000));
+        assert!(worked.contains(&("W9XYZ", "20m")) && worked.contains(&("N0AA", "20m")));
+        assert!(!worked.contains(&("W9XYZ", "40m")));
+        assert!(worked_since(&all, Utc::from_unix_ms(951_782_460_001)).is_empty(), "too long ago");
         assert_eq!(fs::read_to_string(&file).unwrap().matches("<eoh>").count(), 1);
         fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }

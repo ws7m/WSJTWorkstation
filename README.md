@@ -42,6 +42,7 @@ has a DAX channel. If none is open, it makes its own slice. Settings are kept in
 
 - Stations calling CQ show their distance and true direction from your grid, as in
   `CQ W1AAT FN32 [785.5 mi, 045 deg]`. Both are between the middles of the grids.
+  They are green unless the log shows them worked on the same band in the last 8 hours.
 - Click a decode or the waterfall to receive there; right-click the waterfall to
   transmit there.
 - Double-click each station you want to work, and the app works them together. Those

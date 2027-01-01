@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use modem::{Decode, Mode};
-use logging::Qso;
+use logging::{Qso, Utc, worked_since};
 use qso::{Filter, Heard, MAX_SIGNALS, Parsed, Signal, Status, is_to, parse, describe_path};
 
 use crate::bands::{BANDS, band_of, usual_freq};
@@ -17,6 +17,9 @@ use crate::spectrum::{BINS, MAX_HZ};
 /// Waterfall rows kept: about 40 seconds.
 const ROWS: usize = 240;
 const MAX_LINES: usize = 3000;
+/// A station calling CQ is not green if worked on the band this recently.
+const WORKED_MS: u64 = 8 * 3_600_000;
+
 const GREEN: Color32 = Color32::from_rgb(120, 220, 120);
 const RED: Color32 = Color32::from_rgb(255, 110, 100);
 const AMBER: Color32 = Color32::from_rgb(255, 190, 80);
@@ -614,6 +617,7 @@ impl App {
         // Stations being worked, or waiting, stand out.
         let working: Vec<&str> =
             self.qso.contacts.iter().map(|c| c.call.as_str()).chain(self.qso.waiting.iter().map(String::as_str)).collect();
+        let worked = worked_since(&self.log, Utc::from_unix_ms(now_ms().saturating_sub(WORKED_MS) as i64));
         ui.label(RichText::new("UTC      dB   DT   Hz  Message").monospace().weak());
         let height = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).stick_to_bottom(true).show_rows(ui, height, shown.len(), |ui, range| {
@@ -624,7 +628,7 @@ impl App {
                     AMBER
                 } else if is_to(&l.parsed, &self.settings.call) {
                     RED
-                } else if l.parsed.cq {
+                } else if l.parsed.cq && !worked.contains(&(l.parsed.from.as_str(), l.band)) {
                     GREEN
                 } else {
                     Color32::from_gray(205)

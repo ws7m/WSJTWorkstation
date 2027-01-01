@@ -160,7 +160,8 @@ pub fn start(
     thread::spawn(move || decode_jobs(&job_rx, &decode_out, &decoded_tx, &work));
     let thread = thread::spawn(move || {
         let logbook = Logbook::new(log_file);
-        match logbook.recent(50) {
+        // Enough for the busiest day, so the window knows who was just worked.
+        match logbook.recent(2000) {
             Ok(list) => out.send(Event::Log(list)),
             Err(e) => out.send(Event::Problem(format!("Cannot read the log file: {e}"))),
         }
