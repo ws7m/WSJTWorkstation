@@ -24,7 +24,7 @@ impl Logbook {
         let mut f = OpenOptions::new().create(true).append(true).open(&self.file)?;
         let mut text = String::new();
         if f.metadata()?.len() == 0 {
-            text += "Workstation log\n<adif_ver:5>3.1.0 <programid:11>Workstation <eoh>\n";
+            text += "WSJTWorkstation log\n<adif_ver:5>3.1.0 <programid:15>WSJTWorkstation <eoh>\n";
         }
         text += &qso.to_adif();
         text += "\n";

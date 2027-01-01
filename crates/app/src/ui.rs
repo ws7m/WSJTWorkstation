@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use modem::{Decode, Mode};
 use logging::Qso;
-use qso::{Filter, Heard, MAX_SIGNALS, Parsed, Signal, Status, is_to, parse};
+use qso::{Filter, Heard, MAX_SIGNALS, Parsed, Signal, Status, is_to, parse, describe_path};
 
 use crate::bands::{BANDS, band_of, usual_freq};
 use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
@@ -512,6 +512,8 @@ impl App {
                 (AMBER, "Listening until the waiting stations are free".into())
             } else if self.qso.enabled {
                 (AMBER, format!("Next ({}): {next}", if self.qso.first { "even" } else { "odd" }))
+            } else if self.link.is_err() {
+                (Color32::GRAY, "Transmit off. No radio".into())
             } else if !ready {
                 (Color32::GRAY, "To transmit, enter your callsign and grid in Settings".into())
             } else if !next.is_empty() {
@@ -628,10 +630,13 @@ impl App {
                     Color32::from_gray(205)
                 };
                 let doubt = if d.low_confidence { " ?" } else { "" };
+                // How far away a station calling CQ is, and in which direction.
+                let path = if l.parsed.cq { describe_path(&self.settings.grid, &l.parsed.grid) } else { None };
+                let path = path.map(|p| format!(" {p}")).unwrap_or_default();
                 let text = if l.mine {
                     format!("{:06}   Tx      {:>4}  {}", d.utc, d.freq_hz, d.message)
                 } else {
-                    format!("{:06} {:>4} {:>4.1} {:>4}  {}{doubt}", d.utc, d.snr_db, d.dt_s, d.freq_hz, d.message)
+                    format!("{:06} {:>4} {:>4.1} {:>4}  {}{doubt}{path}", d.utc, d.snr_db, d.dt_s, d.freq_hz, d.message)
                 };
                 let mut text = RichText::new(text).monospace().color(color);
                 if !l.mine && working.contains(&l.parsed.from.as_str()) {

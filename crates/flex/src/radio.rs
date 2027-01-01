@@ -150,9 +150,9 @@ impl Radio {
             Some((ip, _)) => Radio::connect(ip),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "no radio found. On a Mac, check that the app you ran this from is allowed in \
-                 System Settings > Privacy & Security > Local Network. If it is, set FLEX_IP to \
-                 the radio's address",
+                "no radio found. On a Mac, allow WSJTWorkstation (or Terminal, if you started it there) in \
+                 System Settings > Privacy & Security > Local Network. If it is allowed, enter the \
+                 radio's address in Settings",
             )),
         }
     }
@@ -270,7 +270,7 @@ impl Radio {
         let reply = self.command(format!("client gui {client_id}").trim())?;
         // Only a label for other programs to show, and some firmware refuses
         // names it does not know.
-        if let Err(e) = self.command("client program Workstation")
+        if let Err(e) = self.command("client program WSJTWorkstation")
             && e.kind() != io::ErrorKind::Other
         {
             return Err(e);

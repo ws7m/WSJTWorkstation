@@ -368,7 +368,7 @@ impl Link {
             self.udp_address = address.clone();
             // "address" or "address:port"
             let target = address.parse().ok().or_else(|| Some(SocketAddr::new(address.parse().ok()?, PORT)));
-            self.udp = target.and_then(|t| Broadcaster::new(t, "Workstation").ok());
+            self.udp = target.and_then(|t| Broadcaster::new(t, "WSJTWorkstation").ok());
             self.heartbeat = Instant::now();
         }
         if let Some(udp) = self.udp.as_ref().filter(|_| self.heartbeat <= Instant::now()) {
@@ -832,7 +832,7 @@ fn decode_jobs(jobs: &Receiver<DecodeJob>, out: &Out, decoded: &Sender<Decoded>,
             let me = Reporter {
                 call: settings.call.clone(),
                 grid: settings.grid.clone(),
-                program: concat!("Workstation ", env!("CARGO_PKG_VERSION")).into(),
+                program: crate::NAME.into(),
                 antenna: settings.antenna.clone(),
                 radio: "FlexRadio".into(),
             };

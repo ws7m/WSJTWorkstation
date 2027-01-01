@@ -13,6 +13,9 @@ mod simulation;
 
 use eframe::egui;
 
+/// Shown in the title.
+const NAME: &str = concat!("WSJTWorkstation ", env!("CARGO_PKG_VERSION"));
+
 /// macOS slows down programs whose window is hidden, which would upset the
 /// timing of transmissions. Ask it not to.
 #[cfg(target_os = "macos")]
@@ -36,9 +39,12 @@ fn main() -> eframe::Result {
         [flag, seconds, file] if flag == "--screenshot" => seconds.parse().ok().map(|s| (s, file.into())),
         _ => None,
     };
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")).expect("the icon is valid");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 750.0]).with_min_inner_size([760.0, 480.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
+            .with_inner_size([1100.0, 750.0]).with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native("Workstation", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, screenshot)))))
+    eframe::run_native(NAME, options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, screenshot)))))
 }

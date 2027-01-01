@@ -137,7 +137,7 @@ Everything needed to operate is in one window. WSJT-X's separate waterfall windo
 - **Unattended operation (assuming US operation):** with the operator at the controls, auto-CQ is local control. Unattended, [47 CFR 97.221](https://www.law.cornell.edu/cfr/text/47/97.221) limits automatic data stations to certain segments; outside them they may only answer, not call CQ. 14.074 MHz is outside them. Design for an operator present.
 - **WSPR transmit:** WSPR is normally left running, so the same concern applies. [47 CFR 97.203](https://www.law.cornell.edu/cfr/text/47/97.203) allows automatically controlled beacons only in listed segments, the lowest being 28.20-28.30 MHz. Receive-only WSPR is unaffected. Default WSPR to receive only.
 - **License:** the WSJT-X decoders are GPLv3, so the app that ships with them will be GPLv3 too. Private use is fine. Giving the app to friends counts as distribution, so they must be able to get the source under the same license; access to the repository is enough. It need not be published.
-- **Name:** the WSJT-X `TRADEMARK.md` asks modified versions not to use "WSJT" in the name. "WSJTWorkstation" should change before copies are shared, since the policy covers distribution, not just public release.
+- **Name:** the WSJT-X `TRADEMARK.md` asks modified versions not to use "WSJT" in the name. The operator chose "WSJTWorkstation" for personal use (2026-12-31); it should change before copies are shared, since the policy covers distribution, not just public release.
 
 ## Flex 6600
 
