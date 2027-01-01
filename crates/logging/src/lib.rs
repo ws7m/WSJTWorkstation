@@ -1,11 +1,13 @@
 //! ADIF records and WSJT-X compatible UDP log messages.
 
+mod database;
 mod logbook;
 mod pskreporter;
 mod time;
 mod udp;
 
-pub use logbook::{Logbook, worked_since};
+pub use database::Database;
+pub use logbook::Logbook;
 pub use pskreporter::{PskReporter, Reporter, Spot};
 pub use time::Utc;
 pub use udp::{Broadcaster, PORT};
@@ -29,6 +31,8 @@ pub struct Qso {
     pub my_grid: String,
     pub tx_power: String,
     pub comment: String,
+    /// The POTA park we are in, such as "US-1234", or empty.
+    pub my_park: String,
 }
 
 impl Qso {
@@ -62,6 +66,10 @@ impl Qso {
         field("my_gridsquare", &self.my_grid);
         field("tx_pwr", &self.tx_power);
         field("comment", &self.comment);
+        if !self.my_park.is_empty() {
+            field("my_sig", "POTA");
+            field("my_sig_info", &self.my_park);
+        }
         out + "<eor>"
     }
 }
@@ -72,7 +80,7 @@ mod tests {
 
     #[test]
     fn writes_adif() {
-        let qso = Qso {
+        let mut qso = Qso {
             call: "W9XYZ".into(),
             grid: "EN37".into(),
             mode: "FT4".into(),
@@ -86,6 +94,7 @@ mod tests {
             my_grid: "FN42".into(),
             tx_power: String::new(),
             comment: "caf\u{e9}".into(),
+            my_park: String::new(),
         };
         assert_eq!(
             qso.to_adif(),
@@ -93,5 +102,7 @@ mod tests {
              <qso_date:8>20261231 <time_on:6>000000 <qso_date_off:8>20261231 <time_off:6>000101 \
              <band:3>20m <freq:9>14.081234 <station_callsign:5>K1ABC <my_gridsquare:4>FN42 <comment:4>caf? <eor>"
         );
+        qso.my_park = "US-1234".into();
+        assert!(qso.to_adif().ends_with("<comment:4>caf? <my_sig:4>POTA <my_sig_info:7>US-1234 <eor>"));
     }
 }

@@ -29,6 +29,7 @@ fn main() -> io::Result<()> {
         my_grid: "AA00".into(),
         tx_power: "5".into(),
         comment: "TEST - DELETE ME".into(),
+        my_park: String::new(),
     })?;
     b.close()?;
     println!("sent a test W1AW contact to {ip}:{port}");

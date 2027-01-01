@@ -1,25 +1,22 @@
 //! The main window.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use modem::{Decode, Mode};
-use logging::{Qso, Utc, worked_since};
+use logging::Qso;
 use qso::{Filter, Heard, MAX_SIGNALS, Parsed, Signal, Status, is_to, parse, describe_path};
 
 use crate::bands::{BANDS, band_of, usual_freq};
 use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
-use crate::settings::{self, Settings, valid_call, valid_grid};
+use crate::settings::{self, Settings, valid_call, valid_grid, valid_park};
 use crate::spectrum::{BINS, MAX_HZ};
 
 /// Waterfall rows kept: about 40 seconds.
 const ROWS: usize = 240;
 const MAX_LINES: usize = 3000;
-/// A station calling CQ is not green if worked on the band this recently.
-const WORKED_MS: u64 = 8 * 3_600_000;
-
 const GREEN: Color32 = Color32::from_rgb(120, 220, 120);
 const RED: Color32 = Color32::from_rgb(255, 110, 100);
 const AMBER: Color32 = Color32::from_rgb(255, 190, 80);
@@ -31,6 +28,8 @@ struct Line {
     band: &'static str,
     decode: Decode,
     parsed: Parsed,
+    /// Cleared from the list on the right.
+    cleared: bool,
 }
 
 /// What was clicked in a list.
@@ -66,6 +65,7 @@ pub struct App {
     power: Option<u32>,
     watts: f32,
     swr: f32,
+    /// The contacts of the last 8 hours, oldest first.
     log: Vec<Qso>,
     dial_hz: u64,
     radio_mode: String,
@@ -175,19 +175,17 @@ impl App {
                             ap: None,
                         };
                         let band = band_of(self.dial_hz).unwrap_or("");
-                        self.lines.push_back(Line { mine: true, start_ms, band, decode, parsed: Parsed::default() });
+                        self.lines.push_back(Line { mine: true, start_ms, band, decode, parsed: Parsed::default(), cleared: false });
                     }
                     self.sending = signals;
                 }
                 Event::Power(p) => self.power = Some(p),
                 Event::Meters { watts, swr } => (self.watts, self.swr) = (watts, swr),
-                Event::Log(mut new) => {
-                    if let [q] = &new[..] {
-                        let to = &self.settings.log_address;
-                        let sent = if to.is_empty() { "not sent to a logging program".into() } else { format!("sent to {to}") };
-                        self.notify(format!("Logged {}, {sent}", q.call));
-                    }
-                    self.log.append(&mut new);
+                Event::Log(list) => self.log = list,
+                Event::Logged(q) => {
+                    let to = &self.settings.log_address;
+                    let sent = if to.is_empty() { "not sent to a logging program".into() } else { format!("sent to {to}") };
+                    self.notify(format!("Logged {}, {sent}", q.call));
                 }
                 Event::Dial { hz, radio_mode } => (self.dial_hz, self.radio_mode) = (hz, radio_mode),
                 Event::Row(row) => {
@@ -206,7 +204,7 @@ impl App {
                     let band = band_of(dial_hz).unwrap_or("");
                     for decode in list {
                         let parsed = parse(&decode.message);
-                        self.lines.push_back(Line { mine: false, start_ms, band, decode, parsed });
+                        self.lines.push_back(Line { mine: false, start_ms, band, decode, parsed, cleared: false });
                     }
                     while self.lines.len() > MAX_LINES {
                         self.lines.pop_front();
@@ -449,11 +447,14 @@ impl App {
             if ui.add(egui::DragValue::new(&mut hz).range(200..=MAX_HZ as u32).suffix(" Hz")).changed() {
                 self.set_rx(hz);
             }
+            if ui.button("Clear").on_hover_text("Empty this list. Contacts in progress and the other lists stay.").clicked() {
+                self.lines.iter_mut().for_each(|l| l.cleared = true);
+            }
         });
         let shown: Vec<usize> = (0..self.lines.len())
             .filter(|i| {
                 let l = &self.lines[*i];
-                l.mine || l.decode.freq_hz.abs_diff(self.rx_hz) <= 10 || is_to(&l.parsed, &self.settings.call)
+                !l.cleared && (l.mine || l.decode.freq_hz.abs_diff(self.rx_hz) <= 10 || is_to(&l.parsed, &self.settings.call))
             })
             .collect();
         let click = self.list(ui, "mine", &shown);
@@ -495,12 +496,20 @@ impl App {
             let ready = self.link.is_ok() && valid_call(&self.settings.call) && valid_grid(&self.settings.grid);
             ui.add_enabled_ui(ready, |ui| {
                 if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX").clicked() {
-                    self.send(Command::CallCq { first: self.cq_first });
+                    self.send(Command::CallCq { first: self.cq_first, tag: "" });
+                }
+                if ui.button("Call CQ POTA").on_hover_text("The same, calling CQ POTA").clicked() {
+                    self.send(Command::CallCq { first: self.cq_first, tag: "POTA" });
                 }
                 let left = !self.qso.contacts.is_empty() || !self.qso.waiting.is_empty() || self.qso.cq_mode;
                 let can_resume = !self.qso.enabled && left;
                 if ui.add_enabled(can_resume, egui::Button::new("Resume")).on_hover_text("Go on with these contacts").clicked() {
                     self.send(Command::Resume);
+                }
+                let mut auto = self.qso.auto;
+                let tip = "Work every station calling CQ that was not worked on this band in the last 8 hours, strongest first. Skips directed calls such as CQ DX. STOP TX switches it off.";
+                if ui.checkbox(&mut auto, "Auto answer").on_hover_text(tip).changed() {
+                    self.send(Command::AutoAnswer(auto));
                 }
             });
             ui.separator();
@@ -511,6 +520,8 @@ impl App {
             }
             let (color, text) = if !self.sending.is_empty() {
                 (RED, format!("SENDING  {}", join(self.sending.iter().map(|s| s.text.as_str()).collect())))
+            } else if self.qso.enabled && next.is_empty() && self.qso.auto {
+                (AMBER, "Listening for stations to answer".into())
             } else if self.qso.enabled && next.is_empty() {
                 (AMBER, "Listening until the waiting stations are free".into())
             } else if self.qso.enabled {
@@ -575,6 +586,7 @@ impl App {
     fn log_list(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong("Log");
+            ui.weak(format!("{} in 8 hours.", self.log.len()));
             if self.settings.log_address.is_empty() {
                 ui.colored_label(RED, "Contacts are NOT sent to a logging program");
                 if ui.small_button("Set its address").clicked() {
@@ -582,6 +594,9 @@ impl App {
                 }
             } else {
                 ui.weak(format!("Sending to {}", self.settings.log_address));
+            }
+            if !self.settings.park.is_empty() {
+                ui.colored_label(AMBER, format!("POTA {}", self.settings.park)).on_hover_text("Contacts are logged from this park. Clear it in Settings when you leave.");
             }
         });
         let mut resend = None;
@@ -617,7 +632,7 @@ impl App {
         // Stations being worked, or waiting, stand out.
         let working: Vec<&str> =
             self.qso.contacts.iter().map(|c| c.call.as_str()).chain(self.qso.waiting.iter().map(String::as_str)).collect();
-        let worked = worked_since(&self.log, Utc::from_unix_ms(now_ms().saturating_sub(WORKED_MS) as i64));
+        let worked: HashSet<(&str, &str)> = self.log.iter().map(|q| (q.call.as_str(), q.band.as_str())).collect();
         ui.label(RichText::new("UTC      dB   DT   Hz  Message").monospace().weak());
         let height = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).stick_to_bottom(true).show_rows(ui, height, shown.len(), |ui, range| {
@@ -687,6 +702,9 @@ impl App {
                 ui.label("Antenna");
                 ui.add(egui::TextEdit::singleline(&mut s.antenna).hint_text("Optional, for PSK Reporter"));
                 ui.end_row();
+                ui.label("POTA park");
+                ui.add(egui::TextEdit::singleline(&mut s.park).hint_text("Like US-1234. Blank if not in a park"));
+                ui.end_row();
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -694,18 +712,21 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut s.log_address).hint_text("Blank for none").desired_width(130.0));
             });
             ui.label(RichText::new("The other computer's address, or your network's broadcast address, such as 192.168.1.255.").weak());
-            ui.label(RichText::new(format!("Every contact is also saved in {}", self.log_file.display())).weak());
+            ui.label(RichText::new(format!("Every contact is also saved in {}, and in log.sqlite beside it", self.log_file.display())).weak());
             ui.separator();
             s.log_address = s.log_address.trim().to_string();
             ui.checkbox(&mut s.psk_reporter, "Report stations I hear to PSK Reporter");
             ui.label(RichText::new("This publishes your callsign, grid, antenna and the stations you hear on pskreporter.info.").weak());
             s.call = s.call.trim().to_uppercase();
+            s.park = s.park.trim().to_uppercase();
             s.radio_ip = s.radio_ip.trim().to_string();
             s.grid = s.grid.trim().chars().enumerate().map(|(i, c)| if i < 4 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
             let problem = if !s.call.is_empty() && !valid_call(&s.call) {
                 Some("Check the callsign.")
             } else if !s.grid.is_empty() && !valid_grid(&s.grid) {
                 Some("Check the grid. Example: FN42 or FN42ab.")
+            } else if !s.park.is_empty() && !valid_park(&s.park) {
+                Some("Check the POTA park. Example: US-1234.")
             } else if !s.radio_ip.is_empty() && s.radio_ip.parse::<std::net::IpAddr>().is_err() {
                 Some("Check the radio address. Example: 192.168.1.50.")
             } else if !s.log_address.is_empty()

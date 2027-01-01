@@ -2,6 +2,7 @@
 //! logging and spotting. Everything that must happen on time is here, because
 //! the screen may stop updating while its window is hidden.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io, thread};
 
 use flex::{AudioSocket, DAX_RATE, FRAMES_PER_PACKET, Halver, Radio, parse_audio, parse_meters};
-use logging::{Broadcaster, Logbook, PORT, PskReporter, Qso, Reporter, Spot, Utc};
+use logging::{Broadcaster, Database, Logbook, PORT, PskReporter, Qso, Reporter, Spot, Utc};
 use modem::{Decode, DecodeRequest, Helper, Mode};
 use qso::{Engine, Finished, Heard, Signal, Status};
 
@@ -24,6 +25,13 @@ use crate::transmit::{self, Sending};
 const MAX_SWR: f32 = 3.0;
 /// How long to wait for the decoder's last pass before transmitting.
 const DECODE_WAIT_MS: u64 = 900;
+
+/// Stations worked on the band this recently need not be worked again.
+const WORKED_MS: u64 = 8 * 3_600_000;
+
+fn recently() -> Utc {
+    Utc::from_unix_ms(now_ms().saturating_sub(WORKED_MS) as i64)
+}
 
 /// Choices made on the screen.
 #[derive(Clone, Debug)]
@@ -41,8 +49,11 @@ pub enum Command {
     Tune(u64),
     /// Set transmit power, 0 to 100.
     Power(u32),
-    /// Call CQ in the first (even) or second (odd) periods.
-    CallCq { first: bool },
+    /// Call CQ in the first (even) or second (odd) periods. `tag` follows CQ,
+    /// as in "CQ POTA"; it may be empty.
+    CallCq { first: bool, tag: &'static str },
+    /// Work every station calling CQ that was not worked recently, or stop that.
+    AutoAnswer(bool),
     /// Reply to a decoded message from the period starting at `start_ms`.
     Answer { start_ms: u64, heard: Heard },
     /// Work all these stations, given as in `Answer`, along with any others.
@@ -76,8 +87,10 @@ pub enum Event {
     /// Transmit power setting of the radio.
     Power(u32),
     Meters { watts: f32, swr: f32 },
-    /// Contacts in the log, oldest first.
+    /// The contacts of the last 8 hours, oldest first.
     Log(Vec<Qso>),
+    /// A contact was just logged.
+    Logged(Box<Qso>),
 }
 
 /// What the radio's packets hold.
@@ -159,12 +172,19 @@ pub fn start(
     let encoder_work = work.join("encoder");
     thread::spawn(move || decode_jobs(&job_rx, &decode_out, &decoded_tx, &work));
     let thread = thread::spawn(move || {
-        let logbook = Logbook::new(log_file);
-        // Enough for the busiest day, so the window knows who was just worked.
-        match logbook.recent(2000) {
-            Ok(list) => out.send(Event::Log(list)),
-            Err(e) => out.send(Event::Problem(format!("Cannot read the log file: {e}"))),
-        }
+        let logbook = Logbook::new(log_file.clone());
+        let database = match Database::open(&log_file.with_extension("sqlite"), &logbook) {
+            Ok((db, copied)) => {
+                if let Some(n) = copied.filter(|n| *n > 0) {
+                    out.send(Event::Problem(format!("Copied {n} contacts from log.adi to the new log database")));
+                }
+                Some(db)
+            }
+            Err(e) => {
+                out.send(Event::Problem(format!("Cannot open the log database, log.sqlite: {e}")));
+                None
+            }
+        };
         let mut link = Link {
             commands,
             jobs,
@@ -175,6 +195,10 @@ pub fn start(
             tune: None,
             power: None,
             logbook,
+            database,
+            unsaved: Vec::new(),
+            listed: Vec::new(),
+            list_again: Instant::now(),
             udp: None,
             udp_address: String::new(),
             heartbeat: Instant::now(),
@@ -192,6 +216,7 @@ pub fn start(
             left_keyed: false,
             dial_hz: 0,
         };
+        link.update_log();
         // Returns Ok only when the screen has closed.
         while let Err(e) = link.run() {
             link.engine.stop();
@@ -223,6 +248,13 @@ struct Link {
     power: Option<u32>,
     engine: Engine,
     logbook: Logbook,
+    /// The same contacts, for finding recent ones. None if it cannot be used.
+    database: Option<Database>,
+    /// Contacts that could not be added to the database yet.
+    unsaved: Vec<Qso>,
+    /// Last list of contacts sent to the screen, and when to look again.
+    listed: Vec<Qso>,
+    list_again: Instant,
     udp: Option<Broadcaster>,
     udp_address: String,
     heartbeat: Instant,
@@ -276,7 +308,8 @@ impl Link {
                     self.power = Some(p.min(100));
                     Ok(())
                 }
-                Ok(Command::CallCq { first }) => self.engine.call_cq(first, now),
+                Ok(Command::CallCq { first, tag }) => self.engine.call_cq(first, tag, now),
+                Ok(Command::AutoAnswer(on)) => self.engine.set_auto(on, now).map(|events| self.handle(events)),
                 Ok(Command::Answer { start_ms, heard }) => self.engine.answer(start_ms / self.period_ms(), &heard, now),
                 Ok(Command::Work(list)) => {
                     let period_ms = self.period_ms();
@@ -352,14 +385,51 @@ impl Link {
             my_grid: s.grid.clone(),
             tx_power: String::new(),
             comment: String::new(),
+            my_park: s.park.clone(),
         };
         let saved = self.logbook.add(&q);
+        self.unsaved.push(q.clone());
         // Before sending, so that a failure to send is what stays on the screen.
-        self.out.send(Event::Log(vec![q.clone()]));
+        self.out.send(Event::Logged(Box::new(q.clone())));
+        self.update_log();
         self.send_to_logger(&q);
         if let Err(e) = saved {
             self.out.send(Event::Problem(format!("{} IS NOT IN THE LOG FILE: {e}", q.call)));
         }
+    }
+
+    /// Add new contacts to the database, and show those of the last 8 hours.
+    fn update_log(&mut self) {
+        self.list_again = Instant::now() + Duration::from_secs(30);
+        let Some(db) = &self.database else { return };
+        let mut problem = None;
+        self.unsaved.retain(|q| match db.add(q) {
+            Ok(()) => false,
+            Err(e) => {
+                problem = Some(format!("{} is not in the log database yet: {e}", q.call));
+                true
+            }
+        });
+        match db.since(recently()) {
+            Ok(list) if list != self.listed => {
+                self.listed.clone_from(&list);
+                self.out.send(Event::Log(list));
+            }
+            Ok(_) => {}
+            Err(e) => problem = Some(format!("Cannot read the log database: {e}")),
+        }
+        if let Some(p) = problem {
+            self.out.send(Event::Problem(p));
+        }
+    }
+
+    /// The stations worked on this band in the last 8 hours.
+    fn worked(&self) -> io::Result<HashSet<String>> {
+        let band = band_of(self.dial_hz).unwrap_or("");
+        let db = self.database.as_ref().ok_or_else(|| io::Error::other("it could not be opened"))?;
+        let mut worked = db.worked_since(band, recently())?;
+        worked.extend(self.unsaved.iter().filter(|q| q.band == band).map(|q| q.call.clone()));
+        Ok(worked)
     }
 
     /// Open the socket for the logging program again if its address changed.
@@ -457,6 +527,10 @@ impl Link {
                 return Err(io::Error::other("radio address changed"));
             }
             self.check_logger();
+            // Contacts grow old, and other programs may change the database.
+            if self.list_again <= Instant::now() && self.sending.is_none() {
+                self.update_log();
+            }
             if let Some(hz) = self.tune.take() {
                 self.end_transmission(radio)?;
                 if let Err(e) = radio.tune(slice, hz) {
@@ -607,6 +681,17 @@ impl Link {
             return Ok(());
         }
         self.considered = period;
+        if self.engine.auto() {
+            match self.worked() {
+                Ok(calls) => self.engine.set_worked(calls),
+                Err(e) => {
+                    // Without this it would work the same stations again and again.
+                    let events = self.engine.set_auto(false, now).unwrap_or_default();
+                    self.handle(events);
+                    self.out.send(Event::Problem(format!("Auto answer is off. Cannot read the log database: {e}")));
+                }
+            }
+        }
         let (signals, events) = self.engine.next(now);
         self.handle(events);
         if !signals.is_empty()

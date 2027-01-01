@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
 use flex::{DAX_RATE, FRAMES_PER_PACKET, Halver, audio_packet, parse_audio};
-use logging::Logbook;
+use logging::{Database, Logbook, Qso, Utc};
 use modem::{DecodeRequest, Helper, Mode};
 use qso::{Engine, Finished, Heard};
 
@@ -133,7 +133,7 @@ fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: Pat
             let mut engine = Engine::new(period_ms);
             engine.configure(call, "EN37", period_ms);
             if calls_cq {
-                engine.call_cq(first, now_ms()).unwrap();
+                engine.call_cq(first, "", now_ms()).unwrap();
             }
             Station { call: call.into(), engine, signal: None, tone_hz, considered: 0, worked: false }
         })
@@ -272,7 +272,7 @@ impl Simulation {
         let logger = UdpSocket::bind("127.0.0.1:0").unwrap();
         logger.set_nonblocking(true).unwrap();
         let log_address = logger.local_addr().unwrap().to_string();
-        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, ..Default::default() };
+        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), ..Default::default() };
         let controls = Controls { settings, rx_hz: 1200, tx_hz: 1700 };
         let background = receiver::start(Default::default(), controls.clone(), folder.join("log.adi"), Some(radio));
         background.send(Command::Configure(controls));
@@ -357,21 +357,32 @@ impl Drop for Simulation {
     }
 }
 
+/// What should happen after the last contact.
+enum Then {
+    /// Send this CQ message again.
+    Cq(&'static str),
+    Stop,
+    /// Listen, with auto answer on.
+    Listen,
+}
+
 /// `calls` gives each station and the audio frequency we should work it on.
-fn check_contacts(s: &Simulation, calls: &[(&str, u64)], back_to_cq: bool) {
+fn check_contacts(s: &Simulation, calls: &[(&str, u64)], then: Then) {
     let mut last = None;
     for _ in calls {
         last = Some(s.wait(140, "logged contact", |e| match e {
-            Event::Log(mut l) if l.len() == 1 => l.pop(),
+            Event::Logged(q) => Some(*q),
             _ => None,
         }));
     }
-    if back_to_cq {
-        s.wait(60, "CQ again", |e| matches!(e, Event::Sending(l) if l.iter().any(|s| s.text == "CQ K1ABC FN42")).then_some(()));
-        s.wait(20, "end of CQ", |e| matches!(e, Event::Sending(l) if l.is_empty()).then_some(()));
-        s.send(Command::Stop);
-    } else {
-        s.wait_problem(40, "Contact complete");
+    match &then {
+        Then::Cq(cq) => {
+            s.wait(60, "CQ again", |e| matches!(e, Event::Sending(l) if l.iter().any(|s| s.text == *cq)).then_some(()));
+            s.wait(20, "end of CQ", |e| matches!(e, Event::Sending(l) if l.is_empty()).then_some(()));
+            s.send(Command::Stop);
+        }
+        Then::Stop => s.wait_problem(40, "Contact complete"),
+        Then::Listen => s.wait(40, "nobody left", |e| matches!(e, Event::Qso(q) if q.contacts.is_empty() && q.enabled && q.auto).then_some(())),
     }
     let count = s.shared.keying.lock().unwrap().len();
     thread::sleep(Duration::from_millis(2 * u64::from(s.mode.period_ms()) + 500));
@@ -380,7 +391,17 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], back_to_cq: bool) {
     let decoded = s.shared.decoded.lock().unwrap();
     println!("they decoded: {decoded:?}");
     assert!(decoded.iter().all(|(_, dt)| dt.abs() < 0.15), "badly timed");
-    let ours = Logbook::new(s.folder.join("log.adi")).recent(9).unwrap();
+    let file = Logbook::new(s.folder.join("log.adi"));
+    let ours: Vec<_> = file.contacts().unwrap().into_iter().map(|c| c.0).collect();
+    let (database, copied) = Database::open(&s.folder.join("log.sqlite"), &file).unwrap();
+    assert!(copied.is_none(), "the program made it");
+    let long_ago = Utc::from_unix_ms(0);
+    let in_order = |mut list: Vec<Qso>| {
+        list.sort_by_key(|q| (q.start, q.call.clone()));
+        list
+    };
+    assert_eq!(in_order(database.since(long_ago).unwrap()), in_order(ours.clone()), "the same in both logs");
+    assert_eq!(database.worked_since("20m", long_ago).unwrap().len(), calls.len());
     let theirs = s.shared.their_log.lock().unwrap();
     assert_eq!((ours.len(), theirs.len()), (calls.len(), calls.len()));
     let (logged, adif) = s.sent_to_logger();
@@ -392,11 +413,17 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], back_to_cq: bool) {
         let report = format!("{:+03}", q.report_sent.parse::<i32>().unwrap());
         assert!(theirs.iter().any(|t| format!("{:+03}", t.report_received.unwrap()) == report), "{report} not in their log");
         assert!(logged.iter().any(|m| m.contains(call)) && adif.iter().any(|m| m.contains(&format!("<call:{}>{call}", call.len()))), "{adif:?}");
+        assert!(q.my_park == "US-1234" && adif.iter().all(|m| m.contains("<my_sig:4>POTA <my_sig_info:7>US-1234")), "{adif:?}");
     }
     s.send(Command::Resend(Box::new(last.unwrap())));
     s.wait_problem(2, "Sent ");
     let (logged, adif) = s.sent_to_logger();
     assert_eq!((logged.len(), adif.len()), (1, 1), "sent again");
+    if matches!(then, Then::Listen) {
+        s.send(Command::AutoAnswer(false));
+        s.wait_problem(2, "Auto answer is off");
+        thread::sleep(Duration::from_millis(500));
+    }
     let commands = s.shared.commands.lock().unwrap();
     assert!(commands.iter().any(|c| c == "transmit set dax=1") && commands.iter().any(|c| c.starts_with("stream remove")));
 }
@@ -405,17 +432,27 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], back_to_cq: bool) {
 #[ignore = "takes about two minutes"]
 fn cq_is_answered() {
     let s = Simulation::start("cq", Mode::Ft8, "W9XYZ", true, false, Faults::default());
-    s.send(Command::CallCq { first: true });
-    check_contacts(&s, &[("W9XYZ", 1200)], true);
+    s.send(Command::CallCq { first: true, tag: "POTA" });
+    check_contacts(&s, &[("W9XYZ", 1200)], Then::Cq("CQ POTA K1ABC FN42"));
 }
 
 #[test]
 #[ignore = "takes about two minutes"]
 fn three_stations_answer_cq() {
     let s = Simulation::start("three", Mode::Ft8, "W9XYZ N0AA G4ABC", true, false, Faults::default());
-    s.send(Command::CallCq { first: true });
-    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], true);
+    s.send(Command::CallCq { first: true, tag: "" });
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Cq("CQ K1ABC FN42"));
     assert_eq!(s.most.get(), 3, "signals at once");
+}
+
+/// The program chooses them itself, from both the even and odd periods.
+#[test]
+#[ignore = "takes about two minutes"]
+fn auto_answers() {
+    let s = Simulation::start("auto", Mode::Ft4, "W9XYZ N0AA G4ABC", false, true, Faults::default());
+    s.send(Command::AutoAnswer(true));
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Listen);
+    assert_eq!(s.most.get(), 2, "signals at once");
 }
 
 /// Two can be worked together. G4ABC transmits in the other periods.
@@ -437,7 +474,7 @@ fn works_selected_stations() {
         s.send(Command::Work(vec![f]));
         thread::sleep(Duration::from_millis(700));
     }
-    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], false);
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Stop);
     assert_eq!(s.most.get(), 2, "signals at once");
 }
 
@@ -452,14 +489,14 @@ fn answers_a_cq() {
         _ => None,
     });
     s.send(Command::Answer { start_ms, heard });
-    check_contacts(&s, &[("W9XYZ", 1700)], false);
+    check_contacts(&s, &[("W9XYZ", 1700)], Then::Stop);
 }
 
 #[test]
 #[ignore = "takes about a minute"]
 fn stops_at_once_and_when_closing() {
     let mut s = Simulation::start("stop", Mode::Ft8, "W9XYZ", false, false, Faults::default());
-    s.send(Command::CallCq { first: now_ms() / 15_000 % 2 == 1 });
+    s.send(Command::CallCq { first: now_ms() / 15_000 % 2 == 1, tag: "" });
     s.wait_sending(35);
     thread::sleep(Duration::from_secs(2));
     assert!(s.keyed());
@@ -472,7 +509,7 @@ fn stops_at_once_and_when_closing() {
     println!("stopped in {:?}", asked.elapsed());
     s.wait(1, "end", |e| matches!(e, Event::Sending(l) if l.is_empty()).then_some(()));
     // Close the program while it is transmitting.
-    s.send(Command::CallCq { first: now_ms() / 15_000 % 2 == 1 });
+    s.send(Command::CallCq { first: now_ms() / 15_000 % 2 == 1, tag: "" });
     s.wait_sending(35);
     thread::sleep(Duration::from_secs(1));
     assert!(s.keyed());
@@ -485,7 +522,7 @@ fn stops_at_once_and_when_closing() {
 #[ignore = "takes about a minute"]
 fn stops_on_high_swr() {
     let s = Simulation::start("swr", Mode::Ft4, "W9XYZ", false, false, Faults { high_swr: true, ..Default::default() });
-    s.send(Command::CallCq { first: true });
+    s.send(Command::CallCq { first: true, tag: "" });
     s.wait_problem(20, "SWR is 5.0");
     thread::sleep(Duration::from_secs(16)); // must not try again
     s.check_keying();
@@ -496,15 +533,15 @@ fn stops_on_high_swr() {
 #[ignore = "takes about a minute"]
 fn stops_when_the_radio_will_not_transmit() {
     let s = Simulation::start("refuse", Mode::Ft4, "W9XYZ", false, false, Faults { refuses_to_transmit: true, ..Default::default() });
-    s.send(Command::CallCq { first: true });
+    s.send(Command::CallCq { first: true, tag: "" });
     s.wait_problem(20, "did not transmit");
     s.check_keying();
     // Nor above the radio's transmit filter, or after changing band.
     let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode: Mode::Ft4, ..Default::default() };
     s.send(Command::Configure(Controls { settings, rx_hz: 1200, tx_hz: 2950 }));
-    s.send(Command::CallCq { first: true });
+    s.send(Command::CallCq { first: true, tag: "" });
     s.wait_problem(20, "filter ends at 3000");
-    s.send(Command::CallCq { first: true });
+    s.send(Command::CallCq { first: true, tag: "" });
     s.send(Command::Tune(7_047_500));
     thread::sleep(Duration::from_secs(16));
     assert_eq!(s.shared.keying.lock().unwrap().len(), 2);

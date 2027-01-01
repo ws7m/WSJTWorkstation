@@ -1,6 +1,6 @@
 //! The ADIF log file, which is the lasting record of every contact.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -32,34 +32,41 @@ impl Logbook {
         f.sync_all()
     }
 
-    /// The latest contacts, oldest first. A missing file is an empty log.
-    pub fn recent(&self, count: usize) -> io::Result<Vec<Qso>> {
+    /// All contacts, each with its text in the file. A missing file is an empty log.
+    pub fn contacts(&self) -> io::Result<Vec<(Qso, String)>> {
         let bytes = match fs::read(&self.file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             other => other?,
         };
-        let mut all: Vec<Qso> = parse_adif(&bytes).iter().filter_map(from_fields).collect();
-        Ok(all.split_off(all.len().saturating_sub(count)))
+        Ok(read_adif(&bytes))
     }
 }
 
-/// The stations worked since a time, each as its callsign and the band.
-pub fn worked_since(log: &[Qso], since: Utc) -> HashSet<(&str, &str)> {
-    log.iter().filter(|q| q.end >= since).map(|q| (q.call.as_str(), q.band.as_str())).collect()
+/// The contacts in some ADIF text, each with its own part of the text.
+pub(crate) fn read_adif(bytes: &[u8]) -> Vec<(Qso, String)> {
+    parse_adif(bytes).into_iter().filter_map(|(fields, text)| Some((from_fields(&fields)?, text))).collect()
 }
 
-/// Split ADIF into records of lower-case field names and their values.
-fn parse_adif(bytes: &[u8]) -> Vec<HashMap<String, String>> {
+/// Split ADIF into records of lower-case field names and their values, each
+/// with its text.
+fn parse_adif(bytes: &[u8]) -> Vec<(HashMap<String, String>, String)> {
     let mut records = Vec::new();
     let mut record = HashMap::new();
-    let mut at = 0;
+    let (mut at, mut start) = (0, 0);
     while let Some(open) = bytes[at..].iter().position(|b| *b == b'<').map(|i| at + i) {
         let Some(close) = bytes[open..].iter().position(|b| *b == b'>').map(|i| open + i) else { break };
         let tag = String::from_utf8_lossy(&bytes[open + 1..close]).to_lowercase();
         at = close + 1;
         match tag.as_str() {
-            "eoh" => record.clear(),
-            "eor" => records.push(std::mem::take(&mut record)),
+            "eoh" => {
+                record.clear();
+                start = at;
+            }
+            "eor" => {
+                let text = String::from_utf8_lossy(&bytes[start..at]).trim().to_string();
+                records.push((std::mem::take(&mut record), text));
+                start = at;
+            }
             _ => {
                 let mut parts = tag.split(':');
                 let name = parts.next().unwrap_or("").to_string();
@@ -90,6 +97,7 @@ fn from_fields(f: &HashMap<String, String>) -> Option<Qso> {
         my_grid: get("my_gridsquare"),
         tx_power: get("tx_pwr"),
         comment: get("comment"),
+        my_park: if get("my_sig") == "POTA" { get("my_sig_info") } else { String::new() },
     })
 }
 
@@ -101,7 +109,7 @@ mod tests {
     fn saves_and_reads_back() {
         let file = std::env::temp_dir().join(format!("logbook-test-{}", std::process::id())).join("log.adi");
         let book = Logbook::new(file.clone());
-        assert!(book.recent(5).unwrap().is_empty());
+        assert!(book.contacts().unwrap().is_empty());
         let mut q = Qso {
             call: "W9XYZ".into(),
             grid: "EN37".into(),
@@ -116,18 +124,14 @@ mod tests {
             my_grid: "FN42".into(),
             tx_power: "10".into(),
             comment: "a <b:9> c".into(),
+            my_park: "US-1234".into(),
         };
         book.add(&q).unwrap();
         q.call = "N0AA".into();
         q.mode = "FT8".into();
         book.add(&q).unwrap();
-        let all = book.recent(5).unwrap();
-        assert_eq!((all.len(), all[0].mode.as_str(), &all[1]), (2, "FT4", &q));
-        assert_eq!(book.recent(1).unwrap(), [q]);
-        let worked = worked_since(&all, Utc::from_unix_ms(951_782_460_000));
-        assert!(worked.contains(&("W9XYZ", "20m")) && worked.contains(&("N0AA", "20m")));
-        assert!(!worked.contains(&("W9XYZ", "40m")));
-        assert!(worked_since(&all, Utc::from_unix_ms(951_782_460_001)).is_empty(), "too long ago");
+        let all = book.contacts().unwrap();
+        assert_eq!((all.len(), all[0].0.mode.as_str(), &all[1]), (2, "FT4", &(q.clone(), q.to_adif())));
         assert_eq!(fs::read_to_string(&file).unwrap().matches("<eoh>").count(), 1);
         fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
@@ -135,7 +139,7 @@ mod tests {
     #[test]
     fn survives_damaged_files() {
         for text in ["", "<", "<call:99999999999999999999>X<eor>", "<call:50>W9XYZ<eor>", "<call:5>W9XYZ <eor>", "<eor><eor>"] {
-            assert!(parse_adif(text.as_bytes()).iter().filter_map(from_fields).next().is_none());
+            assert!(read_adif(text.as_bytes()).is_empty());
         }
     }
 }

@@ -37,8 +37,9 @@ reach the radio. macOS may ask again after a new build. To run without making an
 
 If a Flex program such as SmartSDR or AetherSDR is open, the app uses the slice that
 has a DAX channel. If none is open, it makes its own slice. Settings are kept in
-`~/Library/Application Support/Workstation/settings.txt`, and every contact in
-`log.adi` in the same folder.
+`~/Library/Application Support/WSJT-Workstation/settings.txt`, and every contact in
+`log.adi` and `log.sqlite` in the same folder. The app shows recent contacts from the
+database. If it is missing, the app makes it again from `log.adi`.
 
 - Stations calling CQ show their distance and true direction from your grid, as in
   `CQ W1AAT FN32    785.5 mi, 045 deg`. Both are between the middles of the grids.
@@ -51,11 +52,18 @@ has a DAX channel. If none is open, it makes its own slice. Settings are kept in
   Several are worked at once, each on the frequency where it called. Others wait in a
   queue; when nobody is left the app calls CQ again, until you stop it.
   Stay at the radio: calling CQ has no time limit.
+- Call CQ POTA does the same with `CQ POTA`. Enter your park in Settings, and every
+  contact is logged with it (`MY_SIG` and `MY_SIG_INFO`) until you clear it.
+- **Auto answer** works every station calling CQ that was not worked on the band in the
+  last 8 hours, strongest first, up to Stations at once. Stations that do not reply are
+  left alone for 5 minutes. Directed calls, such as CQ DX or CQ EU, are skipped; double-click
+  to answer one. STOP TX, or changing band or mode, switches it off.
 - **Stations at once** sets the most signals to send together. They share the power:
   each of two gets a quarter of what one signal would have, and each of three a ninth.
 - **STOP TX or Esc stops transmitting at once.** Transmitting also stops when SWR
   stays above 3 and when the band or frequency changes. After calling a station from
   the list, it stops when the contact ends or after 6 unanswered calls.
+- **Clear** empties the list on the right. Contacts in progress go on.
 - To send contacts to a logging program such as MacLoggerDX, enter its address in
   Settings, or your network's broadcast address.
 - A separate guard process stops the radio if the app crashes or freezes. It cannot

@@ -12,6 +12,8 @@ pub struct Settings {
     /// Radio address; empty means find it on the network.
     pub radio_ip: String,
     pub antenna: String,
+    /// The POTA park we are in, added to every contact logged; may be empty.
+    pub park: String,
     pub psk_reporter: bool,
     /// Where to send log messages: a computer, or a network's broadcast
     /// address. Empty means do not send.
@@ -33,6 +35,7 @@ impl Default for Settings {
             grid: String::new(),
             radio_ip: String::new(),
             antenna: String::new(),
+            park: String::new(),
             psk_reporter: false,
             log_address: String::new(),
             power: 10,
@@ -54,7 +57,7 @@ pub fn folder() -> Option<PathBuf> {
     } else {
         env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(home()?.join(".config")))?
     };
-    Some(folder.join("Workstation"))
+    Some(folder.join("WSJT-Workstation"))
 }
 
 fn file() -> Option<PathBuf> {
@@ -78,8 +81,8 @@ impl Settings {
     fn text(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!(
-            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
-            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna),
+            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npark = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
+            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna), clean(&self.park),
             self.psk_reporter, clean(&self.log_address), self.power, self.signals, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
         )
     }
@@ -93,6 +96,7 @@ impl Settings {
                 "grid" => s.grid = value.into(),
                 "radio_ip" => s.radio_ip = value.into(),
                 "antenna" => s.antenna = value.into(),
+                "park" => s.park = value.into(),
                 "psk_reporter" => s.psk_reporter = value == "true",
                 "log_address" => s.log_address = value.into(),
                 "power" => s.power = value.parse().unwrap_or(10).min(100),
@@ -113,6 +117,16 @@ pub fn valid_call(c: &str) -> bool {
         && c.bytes().any(|b| b.is_ascii_digit())
 }
 
+/// A POTA park reference such as "US-1234".
+pub fn valid_park(p: &str) -> bool {
+    p.split_once('-').is_some_and(|(country, number)| {
+        (1..=4).contains(&country.len())
+            && country.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && (4..=5).contains(&number.len())
+            && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 pub fn valid_grid(g: &str) -> bool {
     let b = g.as_bytes();
     matches!(b.len(), 4 | 6)
@@ -131,6 +145,7 @@ mod tests {
             call: "K1ABC".into(),
             grid: "FN42ab".into(),
             antenna: "Dipole = 10 m up".into(),
+            park: "US-1234".into(),
             psk_reporter: true,
             log_address: "192.168.1.255".into(),
             power: 25,
@@ -147,5 +162,7 @@ mod tests {
     fn checks_call_and_grid() {
         assert!(valid_call("K1ABC") && valid_call("VP2E/K1ABC") && !valid_call("K1 ABC") && !valid_call("ABC"));
         assert!(valid_grid("FN42") && valid_grid("FN42ab") && !valid_grid("ZZ42") && !valid_grid("FN4"));
+        assert!(valid_park("US-1234") && valid_park("US-12345") && valid_park("3D2-0001"));
+        assert!(["", "US1234", "US-123", "us-1234", "US-1234,US-5678"].iter().all(|p| !valid_park(p)));
     }
 }

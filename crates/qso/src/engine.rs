@@ -4,6 +4,11 @@
 //! Stations beyond the number of signals wait in a queue. After calling CQ,
 //! everyone who answers is worked, and CQ resumes when nobody is left, until
 //! the operator stops it. Without CQ, transmitting ends with the last contact.
+//!
+//! Auto answer calls stations that are calling CQ, strongest first, whenever
+//! there is room, until it is switched off.
+
+use std::collections::HashSet;
 
 use crate::message::{Parsed, Payload, base_call, parse};
 
@@ -19,6 +24,14 @@ const QUEUE_MS: u64 = 3 * 60_000;
 const FAIR_MS: u64 = 2 * 60_000;
 /// Give up after this long without progress or operator action, except in CQ mode.
 const WATCHDOG_MS: u64 = 6 * 60_000;
+/// Auto answer: leave a station that did not reply alone for this long.
+const TRY_AGAIN_MS: u64 = 5 * 60_000;
+/// Auto answer: after this long in the same periods, compare with the stations
+/// in the others, which we cannot hear while transmitting.
+const TURN_MS: u64 = 5 * 60_000;
+/// Auto answer: what may follow CQ when the call is for anyone. Other words ask
+/// for certain places, such as DX or EU, or for a contest exchange.
+const FOR_ANYONE: [&str; 8] = ["", "POTA", "SOTA", "WWFF", "IOTA", "BOTA", "LOTA", "QRP"];
 /// Lowest audio frequency to transmit on.
 const LOWEST_HZ: u32 = 200;
 
@@ -110,6 +123,14 @@ struct Waiting {
     since_ms: u64,
 }
 
+/// A station calling CQ.
+#[derive(Clone, Debug)]
+struct Calling {
+    call: String,
+    grid: String,
+    heard: Heard,
+}
+
 /// A contact in progress, for the screen.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Working {
@@ -132,6 +153,8 @@ pub struct Status {
     pub waiting: Vec<String>,
     /// Goes back to calling CQ when nobody is left.
     pub cq_mode: bool,
+    /// Calling stations that call CQ.
+    pub auto: bool,
     /// The CQ message, in CQ mode.
     pub cq: String,
     /// We transmit in periods 0, 2, 4... of the minute, not 1, 3, 5...
@@ -153,6 +176,18 @@ pub struct Engine {
     cq_mode: bool,
     /// The parity to call CQ in.
     cq_parity: u64,
+    /// What follows CQ, such as "POTA"; may be empty.
+    cq_tag: String,
+    /// Call stations that are calling CQ.
+    auto: bool,
+    /// Stations calling CQ to anyone in the latest even and odd periods that we heard.
+    calling: [(u64, Vec<Calling>); 2],
+    /// Stations not to call again yet: worked recently on this band.
+    worked: HashSet<String>,
+    /// Stations that did not reply to auto answer, and when we gave up.
+    silent: Vec<(String, u64)>,
+    /// Since when auto answer has transmitted in the same periods.
+    turn_ms: Option<u64>,
     contacts: Vec<Contact>,
     queue: Vec<Waiting>,
     /// Earlier contacts on this band, in case a station missed our last
@@ -251,6 +286,12 @@ impl Engine {
             enabled: false,
             cq_mode: false,
             cq_parity: 0,
+            cq_tag: String::new(),
+            auto: false,
+            calling: Default::default(),
+            worked: HashSet::new(),
+            silent: Vec::new(),
+            turn_ms: None,
             contacts: Vec::new(),
             queue: Vec::new(),
             past: Vec::new(),
@@ -291,6 +332,7 @@ impl Engine {
             contacts: self.contacts.iter().map(working).collect(),
             waiting: self.queue.iter().map(|w| w.contact.call.clone()).collect(),
             cq_mode: self.cq_mode,
+            auto: self.auto,
             cq: if self.cq_mode { self.cq_message() } else { String::new() },
             first: self.parity == 0,
         }
@@ -307,9 +349,14 @@ impl Engine {
     }
 
     /// Call CQ in even or odd periods and work everyone who answers, until
-    /// the operator stops it. Contacts already in progress go on.
-    pub fn call_cq(&mut self, first: bool, now_ms: u64) -> Result<(), String> {
+    /// the operator stops it. Contacts already in progress go on. `tag` goes
+    /// after CQ, as in "CQ POTA"; it may be empty.
+    pub fn call_cq(&mut self, first: bool, tag: &str, now_ms: u64) -> Result<(), String> {
         self.check_ready()?;
+        if !tag.is_empty() && !is_standard(&self.my_call) {
+            return Err(format!("FT8 cannot send CQ {tag} with a special callsign"));
+        }
+        self.cq_tag = tag.into();
         self.start_afresh();
         self.dropped.clear();
         self.cq_mode = true;
@@ -397,6 +444,30 @@ impl Engine {
         Ok(())
     }
 
+    /// Switch auto answer on or off. Contacts in progress go on either way.
+    pub fn set_auto(&mut self, on: bool, now_ms: u64) -> Result<Vec<Event>, String> {
+        if !on {
+            self.auto = false;
+            return Ok(self.check_idle("Auto answer is off").into_iter().collect());
+        }
+        self.check_ready()?;
+        self.start_afresh();
+        self.silent.clear();
+        self.turn_ms = None;
+        self.auto = true;
+        self.enable(now_ms);
+        Ok(Vec::new())
+    }
+
+    pub fn auto(&self) -> bool {
+        self.auto
+    }
+
+    /// Stations worked recently on this band, which auto answer leaves alone.
+    pub fn set_worked(&mut self, calls: HashSet<String>) {
+        self.worked = calls;
+    }
+
     /// Switch transmitting on again for the current contacts, or CQ.
     pub fn resume(&mut self, now_ms: u64) -> Result<(), String> {
         self.check_ready()?;
@@ -410,6 +481,7 @@ impl Engine {
     /// Stop transmitting, keeping the contacts so they can be resumed or logged.
     pub fn stop(&mut self) {
         self.enabled = false;
+        self.auto = false;
     }
 
     /// Stop and forget everything, for example after changing band.
@@ -420,6 +492,7 @@ impl Engine {
         self.queue.clear();
         self.past.clear();
         self.dropped.clear();
+        self.calling = Default::default();
     }
 
     /// Log a contact in progress now, complete or not.
@@ -444,6 +517,18 @@ impl Engine {
         // answering us, the rest does not matter.
         let parsed: Vec<Parsed> = list.iter().map(|h| parse(&h.message)).collect();
         let answers_me: Vec<String> = parsed.iter().filter(|p| self.is_me(&p.to)).map(|p| p.from.clone()).collect();
+        let calling = &mut self.calling[(period % 2) as usize];
+        if calling.0 != period {
+            *calling = (period, Vec::new());
+        }
+        for (h, p) in list.iter().zip(&parsed).filter(|(h, p)| p.cq && !h.doubtful && !p.from.is_empty()) {
+            if !FOR_ANYONE.contains(&p.cq_tag.as_str()) {
+                continue;
+            }
+            // Later passes of the decoder repeat what the earlier ones found.
+            calling.1.retain(|c| c.call != p.from);
+            calling.1.push(Calling { call: p.from.clone(), grid: p.grid.clone(), heard: h.clone() });
+        }
         for (h, p) in list.iter().zip(&parsed) {
             if !self.enabled {
                 return events;
@@ -581,6 +666,71 @@ impl Engine {
         events
     }
 
+    /// Stations auto answer may call, heard in this period, strongest first.
+    fn candidates(&self, period: u64, now_ms: u64) -> Vec<Calling> {
+        let (heard_in, list) = &self.calling[(period % 2) as usize];
+        if !self.auto || *heard_in != period {
+            return Vec::new();
+        }
+        let known = |call: &str| self.contacts.iter().chain(self.queue.iter().map(|w| &w.contact)).any(|c| c.is(call));
+        let silent = |call: &str| self.silent.iter().any(|(c, at)| c == call && now_ms.saturating_sub(*at) < TRY_AGAIN_MS);
+        let mut list: Vec<Calling> = list
+            .iter()
+            .filter(|c| !self.worked.contains(&c.call) && !self.dropped.contains(&c.call) && !known(&c.call) && !silent(&c.call))
+            .filter(|c| !self.is_me(&c.call) && (is_standard(&c.call) || is_standard(&self.my_call)))
+            .cloned()
+            .collect();
+        list.sort_by_key(|c| std::cmp::Reverse(c.heard.snr_db));
+        list
+    }
+
+    /// Auto answer is free to transmit in either period.
+    fn either_period(&self) -> bool {
+        self.auto && !self.cq_mode && self.contacts.is_empty()
+    }
+
+    /// Auto answer: start calling the strongest stations that were calling CQ
+    /// in the last period, while there is room.
+    fn pick(&mut self, now_ms: u64) {
+        let period = now_ms / self.period_ms;
+        if !self.auto || period == 0 {
+            return;
+        }
+        let turn_over = self.turn_ms.is_none_or(|t| now_ms.saturating_sub(t) > TURN_MS);
+        let found = self.candidates(period - 1, now_ms);
+        if self.either_period() {
+            if !turn_over && period % 2 != self.parity {
+                return; // stay in the same periods for now
+            }
+            if found.is_empty() {
+                self.turn_ms = None;
+                return;
+            }
+            if turn_over {
+                // Start with the strongest of all, whichever period they use.
+                let best = |list: &[Calling]| list.first().map(|c| c.heard.snr_db);
+                let other = period.saturating_sub(2);
+                if self.calling[(other % 2) as usize].0 != other || best(&self.candidates(other, now_ms)) > best(&found) {
+                    return;
+                }
+                self.turn_ms = None;
+            }
+            self.parity = period % 2;
+        } else if period % 2 != self.parity || (!self.cq_mode && turn_over && self.turn_ms.is_some()) {
+            return; // let these finish, then compare
+        }
+        // Stations that we can only work in the other periods get a turn.
+        if self.queue.iter().any(|w| w.ready && w.parity != self.parity && now_ms.saturating_sub(w.since_ms) > FAIR_MS) {
+            return;
+        }
+        for c in found.into_iter().take(self.signals.saturating_sub(self.contacts.len())) {
+            let mut contact = Contact::new(&c.call, &c.heard, &c.grid, Step::Call, now_ms);
+            contact.tx_hz = self.free_near(contact.want_hz);
+            self.turn_ms.get_or_insert(now_ms);
+            self.contacts.push(contact);
+        }
+    }
+
     /// The frequency nearest to the one wanted that does not overlap a signal
     /// we are already sending.
     fn free_near(&self, wanted: u32) -> u32 {
@@ -611,7 +761,7 @@ impl Engine {
 
     /// Contact `i` is not working out.
     fn give_up(&mut self, i: usize, why: String) -> Event {
-        if !self.cq_mode && self.contacts.len() == 1 && self.queue.is_empty() {
+        if !self.cq_mode && !self.auto && self.contacts.len() == 1 && self.queue.is_empty() {
             // Keep it, so the operator can resume or log it.
             self.stop();
             return Event::Stopped(why);
@@ -625,11 +775,11 @@ impl Engine {
     pub fn answered(&self, period: u64) -> bool {
         let all = !self.contacts.is_empty() && self.contacts.iter().all(|c| c.answered == Some(period));
         // With room for more, another caller may still be found.
-        all && (self.contacts.len() >= self.signals || (!self.cq_mode && self.queue.is_empty()))
+        all && (self.contacts.len() >= self.signals || (!self.cq_mode && !self.auto && self.queue.is_empty()))
     }
 
     pub fn is_our_period(&self, period: u64) -> bool {
-        self.enabled && period % 2 == self.parity
+        self.enabled && (period % 2 == self.parity || self.either_period())
     }
 
     /// The messages to send together now, or none. Call once at the start of
@@ -637,7 +787,8 @@ impl Engine {
     pub fn next(&mut self, now_ms: u64) -> (Vec<Signal>, Vec<Event>) {
         let mut events = Vec::new();
         self.on_air.clear();
-        let limit = if self.queue.iter().any(|w| w.ready) { MAX_TRIES_BUSY } else { MAX_TRIES };
+        let others = !self.candidates((now_ms / self.period_ms).saturating_sub(1), now_ms).is_empty();
+        let limit = if others || self.queue.iter().any(|w| w.ready) { MAX_TRIES_BUSY } else { MAX_TRIES };
         for i in (0..self.contacts.len()).rev() {
             if !self.enabled {
                 break;
@@ -648,6 +799,9 @@ impl Engine {
                 events.extend(self.finish(i));
             } else if c.tries >= limit {
                 let why = format!("No reply from {}", c.call);
+                let call = c.call.clone();
+                self.silent.retain(|s| s.0 != call);
+                self.silent.push((call, now_ms));
                 events.push(self.give_up(i, why));
             } else if !self.cq_mode && now_ms.saturating_sub(c.active_ms) > WATCHDOG_MS {
                 let why = format!("No progress with {} in {} minutes", c.call, WATCHDOG_MS / 60_000);
@@ -656,6 +810,7 @@ impl Engine {
         }
         if self.enabled {
             events.extend(self.fill(now_ms, None));
+            self.pick(now_ms);
             events.extend(self.check_idle("No stations left"));
         }
         // The next stations may need us in the other periods.
@@ -745,9 +900,9 @@ impl Engine {
         self.check_idle("Contact complete")
     }
 
-    /// Without CQ, switch off when there is nobody left to work.
+    /// Without CQ or auto answer, switch off when there is nobody left to work.
     fn check_idle(&mut self, why: &str) -> Option<Event> {
-        let idle = self.enabled && !self.cq_mode && self.contacts.is_empty() && self.queue.is_empty();
+        let idle = self.enabled && !self.cq_mode && !self.auto && self.contacts.is_empty() && self.queue.is_empty();
         idle.then(|| {
             self.stop();
             Event::Stopped(why.into())
@@ -783,7 +938,13 @@ impl Engine {
 
     fn cq_message(&self) -> String {
         let me = &self.my_call;
-        if is_standard(me) { format!("CQ {me} {}", self.my_grid) } else { format!("CQ {me}") }
+        if !is_standard(me) {
+            format!("CQ {me}")
+        } else if self.cq_tag.is_empty() {
+            format!("CQ {me} {}", self.my_grid)
+        } else {
+            format!("CQ {} {me} {}", self.cq_tag, self.my_grid)
+        }
     }
 
     fn message(&self, c: &Contact) -> String {
@@ -900,7 +1061,7 @@ mod tests {
     #[test]
     fn completes_a_contact_from_cq() {
         let (mut a, mut b) = (engine("K1ABC", "FN42ab"), engine("W9XYZ", "EN37"));
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         b.answer(0, &heard("CQ K1ABC FN42", -5), 0).unwrap();
         let (sent, log_a, log_b) = run(&mut a, &mut b, 1, 10, &[]);
         assert_eq!(
@@ -924,7 +1085,7 @@ mod tests {
     fn completes_whichever_single_message_is_lost() {
         for lost in 1..=5 {
             let (mut a, mut b) = (engine("K1ABC", "FN42"), engine("W9XYZ", "EN37"));
-            a.call_cq(true, 0).unwrap();
+            a.call_cq(true, "", 0).unwrap();
             b.answer(0, &heard("CQ K1ABC FN42", -5), 0).unwrap();
             let (sent, log_a, log_b) = run(&mut a, &mut b, 1, 20, &[lost]);
             assert_eq!((log_a.len(), log_b.len()), (1, 1), "lost {lost}: {sent:?}");
@@ -936,7 +1097,7 @@ mod tests {
     fn works_special_callsigns() {
         for (x, y) in [("W1AW/5LA", "W9XYZ"), ("K1ABC", "VP2E/W9XYZ"), ("K1ABC/P", "W9XYZ")] {
             let (mut a, mut b) = (engine(x, "FN42"), engine(y, "EN37"));
-            a.call_cq(true, 0).unwrap();
+            a.call_cq(true, "", 0).unwrap();
             let cq = upcoming(&a);
             b.answer(0, &heard(&cq, -5), 0).unwrap();
             let (sent, log_a, log_b) = run(&mut a, &mut b, 1, 10, &[]);
@@ -956,7 +1117,7 @@ mod tests {
         assert_eq!(sent.len(), MAX_TRIES as usize);
         assert!(log.is_empty() && !a.enabled());
         // Nobody answers CQ: go on until told to stop.
-        a.call_cq(true, 41 * P).unwrap();
+        a.call_cq(true, "", 41 * P).unwrap();
         let (sent, ..) = run(&mut a, &mut b, 41, 80, &[]);
         assert_eq!(sent.len(), 40);
         a.stop();
@@ -976,10 +1137,10 @@ mod tests {
     #[test]
     fn ignores_what_it_should() {
         let mut a = engine("K1ABC", "FN42");
-        assert!(engine("", "").call_cq(true, 0).is_err());
+        assert!(engine("", "").call_cq(true, "", 0).is_err());
         assert!(a.answer(0, &heard("K1ABC <...> 73", 0), 0).is_err());
         assert!(a.answer(0, &heard("CQ K1ABC FN42", 0), 0).is_err());
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         // Doubtful, not to us, leftovers from an earlier contact.
         a.heard(1, &[Heard { doubtful: true, ..heard("K1ABC W9XYZ EN37", 0) }], 0);
         a.heard(1, &[heard("N0AA W9XYZ EN37", 0), heard("K1ABC W9XYZ 73", 0), heard("K1ABC W9XYZ RR73", 0)], 0);
@@ -1022,7 +1183,7 @@ mod tests {
     #[test]
     fn works_all_callers_then_calls_cq_again() {
         let mut a = engine("K1ABC", "FN42");
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         let (sent, events) = play(&mut a, 1, &[
             &["K1ABC W9XYZ EN37", "K1ABC N0AA EN10"],
             &["K1ABC W9XYZ R-05", "K1ABC G4ABC IO91", "K1ABC N0AA EN10"], // another caller joins
@@ -1056,7 +1217,7 @@ mod tests {
     #[test]
     fn drops_callers_who_go_away() {
         let mut a = engine("K1ABC", "FN42");
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         // W9XYZ is never heard again; G4ABC works someone else meanwhile.
         let (sent, events) = play(&mut a, 1, &[
             &["K1ABC W9XYZ EN37", "K1ABC N0AA EN10", "K1ABC G4ABC IO91"],
@@ -1087,7 +1248,7 @@ mod tests {
     #[test]
     fn repeats_a_lost_rr73_but_logs_once() {
         let mut a = engine("K1ABC", "FN42");
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         let (sent, events) = play(&mut a, 1, &[
             &["K1ABC W9XYZ EN37"],
             &["K1ABC W9XYZ R-05"],
@@ -1115,7 +1276,7 @@ mod tests {
     #[test]
     fn works_several_callers_together() {
         let mut a = three();
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         let (sent, events) = play(&mut a, 1, &[
             &["K1ABC W9XYZ EN37", "K1ABC N0AA EN10", "K1ABC G4ABC IO91", "K1ABC VE3AA FN03"],
             // N0AA is slow; the others go on without it.
@@ -1139,7 +1300,7 @@ mod tests {
     #[test]
     fn answers_where_called_without_overlap() {
         let mut a = three();
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         let at = |m: &str, freq_hz| Heard { freq_hz, ..heard(m, -7) };
         a.heard(1, &[at("K1ABC W9XYZ EN37", 700), at("K1ABC N0AA EN10", 710), at("K1ABC G4ABC IO91", 2990)], P);
         let (signals, _) = a.next(2 * P);
@@ -1194,12 +1355,170 @@ mod tests {
             assert_eq!(upcoming(&a), "N0AA K1ABC R+00");
             // One that called us, also when its messages come in two passes.
             let mut a = engine("K1ABC", "FN42");
-            a.call_cq(true, 0).unwrap();
+            a.call_cq(true, "", 0).unwrap();
             a.heard(1, &[heard("K1ABC G4ABC IO91", 0)], P);
             a.heard(3, &list, 3 * P);
             a.heard(3, &both[1..], 3 * P);
             assert_eq!(a.status().waiting, ["N0AA"]);
         }
+    }
+
+    #[test]
+    fn calls_cq_pota() {
+        let (mut a, mut b) = (engine("K1ABC", "FN42ab"), engine("W9XYZ", "EN37"));
+        a.call_cq(true, "POTA", 0).unwrap();
+        b.answer(0, &heard("CQ POTA K1ABC FN42", -5), 0).unwrap();
+        let (sent, log_a, _) = run(&mut a, &mut b, 1, 8, &[]);
+        assert_eq!((log_a.len(), sent.last().unwrap().as_str()), (1, "CQ POTA K1ABC FN42"));
+        a.call_cq(true, "", 0).unwrap();
+        assert_eq!(upcoming(&a), "CQ K1ABC FN42");
+        assert!(engine("W1AW/5LA", "FN42").call_cq(true, "POTA", 0).is_err());
+    }
+
+    fn calls(e: &Engine) -> Vec<String> {
+        e.status().contacts.into_iter().map(|c| c.call).collect()
+    }
+
+    /// CQs as heard, given as callsign and strength, each on its own frequency.
+    fn cqs(list: &[(&str, i32)]) -> Vec<Heard> {
+        let at = |(i, (call, snr)): (usize, &(&str, i32))| Heard { freq_hz: 500 + 200 * i as u32, ..heard(&format!("CQ {call} EN10"), *snr) };
+        list.iter().enumerate().map(at).collect()
+    }
+
+    #[test]
+    fn auto_answer_works_the_strongest_first() {
+        let mut a = three();
+        a.set_worked(["W1OLD".to_string()].into());
+        a.set_auto(true, 0).unwrap();
+        a.heard(0, &[], 0);
+        // Two passes of the decoder, the second with more.
+        let list = [("W9XYZ", -15), ("W1OLD", 20), ("N0AA", 3), ("G4ABC", -20), ("VE3AA", -2)];
+        a.heard(1, &cqs(&list)[..2], 2 * P - 1000);
+        assert!(calls(&a).is_empty(), "wait for the rest");
+        let mut all = cqs(&list);
+        all.push(Heard { doubtful: true, ..heard("CQ K9BAD EN10", 30) });
+        all.push(heard("N0CALL W5BSY EM10", 30));
+        a.heard(1, &all, 2 * P);
+        assert!(a.is_our_period(2));
+        let (signals, _) = a.next(2 * P);
+        assert_eq!(calls(&a), ["N0AA", "VE3AA", "W9XYZ"]);
+        assert_eq!(signals.iter().map(|s| s.freq_hz).collect::<Vec<_>>(), [900, 1300, 500], "where they call");
+        a.sent(2 * P + 13_000);
+        // N0AA answers someone else, which makes room for the last.
+        let mut next = vec![heard("K5XX N0AA -03", 3)];
+        next.extend(cqs(&[("G4ABC", -20), ("W1OLD", 20)]));
+        a.heard(3, &next, 4 * P);
+        a.next(4 * P);
+        assert_eq!(calls(&a), ["VE3AA", "W9XYZ", "G4ABC"]);
+        // Later N0AA is free again.
+        a.sent(4 * P + 13_000);
+        a.drop_station("G4ABC");
+        a.heard(5, &cqs(&[("N0AA", 3), ("G4ABC", 9)]), 6 * P);
+        a.next(6 * P);
+        assert_eq!(calls(&a), ["VE3AA", "W9XYZ", "N0AA"]);
+    }
+
+    #[test]
+    fn auto_answer_skips_directed_calls() {
+        let mut a = three();
+        a.set_signals(5, 1500, 2900);
+        a.set_auto(true, 0).unwrap();
+        a.heard(10, &[], 11 * P);
+        let list = ["CQ DX N0AA EN10", "CQ EU W9XYZ EN37", "CQ NE W7DEL CN88", "CQ 290 K5XX EM10", "CQ TEST K9BB EN50",
+            "CQ POTA G4ABC IO91", "CQ SOTA W1AA FN42", "CQ VE3AA FN03"];
+        let list: Vec<_> = list.iter().enumerate().map(|(i, m)| Heard { freq_hz: 400 + 200 * i as u32, ..heard(m, -(i as i32)) }).collect();
+        a.heard(11, &list, 12 * P);
+        a.next(12 * P);
+        assert_eq!(calls(&a), ["G4ABC", "W1AA", "VE3AA"]);
+        // The operator can still choose one.
+        a.work(&[(11, list[0].clone())], 12 * P).unwrap();
+        assert_eq!(calls(&a).last().unwrap(), "N0AA");
+    }
+
+    #[test]
+    fn auto_answer_goes_on_until_switched_off() {
+        let (mut a, mut b) = (engine("K1ABC", "FN42"), engine("W9XYZ", "EN37"));
+        b.call_cq(true, "", 0).unwrap();
+        a.set_auto(true, 0).unwrap();
+        let (sent, log_a, log_b) = run(&mut a, &mut b, 0, 7, &[]);
+        assert_eq!((log_a.len(), log_b.len()), (1, 1), "{sent:?}");
+        assert!(a.enabled() && a.status().auto && a.status().contacts.is_empty());
+        // Not again, once it is in the log.
+        a.set_worked(["W9XYZ".to_string()].into());
+        let (sent, ..) = run(&mut a, &mut b, 7, 40, &[]);
+        assert!(sent.iter().all(|m| m == "CQ W9XYZ EN37"), "{sent:?}");
+        assert_eq!(a.set_auto(false, 50 * P).unwrap(), [Event::Stopped("Auto answer is off".into())]);
+        assert!(!a.enabled());
+        // Stop, or a new band, switches it off at once.
+        a.set_auto(true, 50 * P).unwrap();
+        a.stop();
+        assert!(!a.status().auto);
+        a.set_auto(true, 50 * P).unwrap();
+        a.clear();
+        a.heard(51, &cqs(&[("N0AA", 0)]), 52 * P);
+        assert!(!a.status().auto && a.next(52 * P).0.is_empty());
+        // Switching it off lets a contact in progress finish.
+        a.set_auto(true, 52 * P).unwrap();
+        a.heard(52, &[], 53 * P);
+        a.heard(53, &cqs(&[("N0AA", 0)]), 54 * P);
+        assert_eq!(a.next(54 * P).0.len(), 1);
+        assert!(a.set_auto(false, 54 * P).unwrap().is_empty() && a.enabled());
+    }
+
+    #[test]
+    fn auto_answer_leaves_silent_stations_alone_for_a_while() {
+        let mut a = engine("K1ABC", "FN42");
+        a.set_auto(true, 0).unwrap();
+        let mut called = Vec::new();
+        for n in 0..50 {
+            let now = n * P;
+            if a.is_our_period(n) {
+                let (signals, _) = a.next(now);
+                if let Some(s) = signals.first() {
+                    called.push((n, s.text.split(' ').next().unwrap().to_string()));
+                    a.sent(now + 13_000);
+                    continue;
+                }
+            }
+            // They call in even periods, and never hear us.
+            a.heard(n, &if n % 2 == 0 { cqs(&[("N0AA", 5), ("W9XYZ", -5)]) } else { vec![] }, now + P);
+        }
+        let of = |call: &str| called.iter().filter(|c| c.1 == call).map(|c| c.0).collect::<Vec<_>>();
+        let (strong, weak) = (of("N0AA"), of("W9XYZ"));
+        assert_eq!(strong[..3], [1, 3, 5], "{called:?}");
+        assert_eq!(weak[0], 7, "{called:?}");
+        assert!(strong.len() > 3 && (strong[3] - 7) * P >= TRY_AGAIN_MS - 2 * P, "{called:?}");
+        assert!(a.enabled());
+    }
+
+    #[test]
+    fn auto_answer_compares_both_periods() {
+        let mut a = three();
+        a.set_auto(true, 0).unwrap();
+        let (even, odd) = (cqs(&[("N0AA", -18)]), cqs(&[("W9XYZ", 8)]));
+        // Hold on for the stronger one, which was heard a period earlier.
+        a.heard(11, &odd, 12 * P);
+        assert!(a.next(12 * P).0.is_empty(), "nothing known of the even periods");
+        a.heard(12, &even, 13 * P);
+        assert!(a.next(13 * P).0.is_empty());
+        a.heard(13, &odd, 14 * P);
+        assert_eq!(a.next(14 * P).0[0].text, "W9XYZ K1ABC FN42");
+        a.sent(14 * P + 13_000);
+        assert!(!a.is_our_period(15), "only after every contact has ended");
+    }
+
+    #[test]
+    fn auto_answer_with_cq() {
+        let mut a = three();
+        a.call_cq(true, "", 0).unwrap();
+        a.set_auto(true, 0).unwrap();
+        assert_eq!(a.next(0).0[0].text, "CQ K1ABC FN42");
+        a.sent(13_000);
+        let mut list = cqs(&[("N0AA", 5), ("VE3AA", 6), ("G4ABC", 7)]);
+        list.push(Heard { freq_hz: 2000, ..heard("K1ABC W9XYZ EN37", -20) });
+        a.heard(1, &list, 2 * P);
+        a.next(2 * P);
+        assert_eq!(calls(&a), ["W9XYZ", "G4ABC", "VE3AA"], "those who call us come first");
     }
 
     #[test]
@@ -1245,7 +1564,7 @@ mod tests {
     #[test]
     fn a_late_decode_does_not_skip_a_message() {
         let mut a = three();
-        a.call_cq(true, 0).unwrap();
+        a.call_cq(true, "", 0).unwrap();
         a.heard(1, &[heard("K1ABC W9XYZ EN37", 0)], P);
         a.next(2 * P);
         a.sent(2 * P);
