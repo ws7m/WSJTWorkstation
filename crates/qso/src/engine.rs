@@ -7,8 +7,8 @@
 //!
 //! Auto answer works everyone who calls us, and calls stations that are calling
 //! CQ, strongest first, whenever there is room, until it is switched off.
-//! Stations calling CQ POTA are called only if that is switched on too, and then
-//! also in CQ mode.
+//! Stations calling CQ POTA have their own switch, which works alone, with auto
+//! answer, and in CQ mode.
 
 use std::collections::HashSet;
 
@@ -161,6 +161,8 @@ pub struct Status {
     pub cq_mode: bool,
     /// Calling stations that call CQ.
     pub auto: bool,
+    /// Calling stations that call CQ POTA.
+    pub pota: bool,
     /// The CQ message, in CQ mode.
     pub cq: String,
     /// We transmit in periods 0, 2, 4... of the minute, not 1, 3, 5...
@@ -186,7 +188,7 @@ pub struct Engine {
     cq_tag: String,
     /// Call stations that are calling CQ.
     auto: bool,
-    /// Call stations that are calling CQ POTA, in CQ mode and with auto answer.
+    /// Call stations that are calling CQ POTA.
     pota: bool,
     /// Stations calling CQ to anyone in the latest even and odd periods that we heard.
     calling: [(u64, Vec<Calling>); 2],
@@ -324,8 +326,8 @@ impl Engine {
     pub fn configure(&mut self, my_call: &str, my_grid: &str, period_ms: u64) {
         let my_grid = my_grid.get(..4).unwrap_or("");
         if (self.my_call.as_str(), self.my_grid.as_str(), self.period_ms) != (my_call, my_grid, period_ms) {
-            let (signals, cq_hz, highest_hz, pota) = (self.signals, self.cq_hz, self.highest_hz, self.pota);
-            *self = Engine { my_call: my_call.into(), my_grid: my_grid.into(), signals, cq_hz, highest_hz, pota, ..Engine::new(period_ms) };
+            let (signals, cq_hz, highest_hz) = (self.signals, self.cq_hz, self.highest_hz);
+            *self = Engine { my_call: my_call.into(), my_grid: my_grid.into(), signals, cq_hz, highest_hz, ..Engine::new(period_ms) };
         }
     }
 
@@ -352,6 +354,7 @@ impl Engine {
             waiting: self.queue.iter().map(|w| w.contact.call.clone()).collect(),
             cq_mode: self.cq_mode,
             auto: self.auto,
+            pota: self.pota,
             cq: if self.cq_mode { self.cq_message() } else { String::new() },
             first: self.parity == 0,
         }
@@ -469,28 +472,35 @@ impl Engine {
             self.auto = false;
             return Ok(self.check_idle("Auto answer is off").into_iter().collect());
         }
+        self.start_choosing(now_ms)?;
+        self.auto = true;
+        Ok(Vec::new())
+    }
+
+    /// Switch working stations that call CQ POTA on or off, in the same way.
+    pub fn set_pota(&mut self, on: bool, now_ms: u64) -> Result<Vec<Event>, String> {
+        if !on {
+            self.pota = false;
+            return Ok(self.check_idle("Auto work POTA is off").into_iter().collect());
+        }
+        self.start_choosing(now_ms)?;
+        self.pota = true;
+        Ok(Vec::new())
+    }
+
+    fn start_choosing(&mut self, now_ms: u64) -> Result<(), String> {
         self.check_ready()?;
         self.start_afresh();
         self.silent.clear();
         (self.turn_ms, self.prefer) = (None, None);
-        self.auto = true;
         self.enable(now_ms);
-        Ok(Vec::new())
-    }
-
-    pub fn auto(&self) -> bool {
-        self.auto
+        Ok(())
     }
 
     /// Whether we may call stations by ourselves, so that [`Engine::set_worked`]
     /// must be kept up to date.
     pub fn chooses(&self) -> bool {
-        self.auto || (self.cq_mode && self.pota)
-    }
-
-    /// Whether to call stations calling CQ POTA. This alone starts nothing.
-    pub fn set_pota(&mut self, on: bool) {
-        self.pota = on;
+        self.auto || self.pota
     }
 
     /// Stations worked recently on this band, which are left alone, if known.
@@ -511,7 +521,7 @@ impl Engine {
     /// Stop transmitting, keeping the contacts so they can be resumed or logged.
     pub fn stop(&mut self) {
         self.enabled = false;
-        self.auto = false;
+        (self.auto, self.pota) = (false, false);
     }
 
     /// Stop and forget everything, for example after changing band.
@@ -730,9 +740,9 @@ impl Engine {
         list
     }
 
-    /// Auto answer is free to transmit in either period.
+    /// While only choosing stations, we are free to transmit in either period.
     fn either_period(&self) -> bool {
-        self.auto && !self.cq_mode && self.contacts.is_empty()
+        self.chooses() && !self.cq_mode && self.contacts.is_empty()
     }
 
     /// Start calling the strongest stations that were calling CQ in the last
@@ -819,7 +829,7 @@ impl Engine {
 
     /// Contact `i` is not working out.
     fn give_up(&mut self, i: usize, why: String) -> Event {
-        if !self.cq_mode && !self.auto && self.contacts.len() == 1 && self.queue.is_empty() {
+        if !self.cq_mode && !self.chooses() && self.contacts.len() == 1 && self.queue.is_empty() {
             // Keep it, so the operator can resume or log it.
             self.stop();
             return Event::Stopped(why);
@@ -833,7 +843,7 @@ impl Engine {
     pub fn answered(&self, period: u64) -> bool {
         let all = !self.contacts.is_empty() && self.contacts.iter().all(|c| c.answered == Some(period));
         // With room for more, another caller may still be found.
-        all && (self.contacts.len() >= self.signals || (!self.cq_mode && !self.auto && self.queue.is_empty()))
+        all && (self.contacts.len() >= self.signals || (!self.cq_mode && !self.chooses() && self.queue.is_empty()))
     }
 
     pub fn is_our_period(&self, period: u64) -> bool {
@@ -963,9 +973,9 @@ impl Engine {
         self.check_idle("Contact complete")
     }
 
-    /// Without CQ or auto answer, switch off when there is nobody left to work.
+    /// Unless calling CQ or choosing stations, switch off when there is nobody left to work.
     fn check_idle(&mut self, why: &str) -> Option<Event> {
-        let idle = self.enabled && !self.cq_mode && !self.auto && self.contacts.is_empty() && self.queue.is_empty();
+        let idle = self.enabled && !self.cq_mode && !self.chooses() && self.contacts.is_empty() && self.queue.is_empty();
         idle.then(|| {
             self.stop();
             Event::Stopped(why.into())
@@ -1492,7 +1502,7 @@ mod tests {
         let list: Vec<_> = list.iter().enumerate().map(|(i, m)| Heard { freq_hz: 400 + 200 * i as u32, ..heard(m, -(i as i32)) }).collect();
         a.heard(11, &list, 12 * P);
         let mut with_pota = a.clone();
-        with_pota.set_pota(true);
+        with_pota.set_pota(true, 0).unwrap();
         with_pota.next(12 * P);
         assert_eq!(calls(&with_pota), ["G4ABC", "W1AA", "VE3AA"]);
         a.next(12 * P);
@@ -1689,11 +1699,60 @@ mod tests {
         assert_eq!((calls(&a), a.status().waiting), (vec!["N0AA".to_string()], ["VE3AA", "G4ABC", "W9XYZ"].map(String::from).to_vec()));
     }
 
+    /// With nothing else on, it finds them in either period, and only them.
+    #[test]
+    fn works_pota_stations_by_itself() {
+        let pota = |call: &str| [heard(&format!("CQ POTA {call} EN10"), -9)];
+        for side in [0, 1] {
+            let mut a = three();
+            a.set_pota(true, 0).unwrap();
+            assert!(a.enabled() && a.status().pota && !a.status().auto);
+            // Plain CQs, and someone calling us, are left alone.
+            let others = [heard("CQ VE3AA EN10", 5), heard("K1ABC W9XYZ EN37", 3)];
+            for n in 10..14 {
+                a.heard(n, &others, (n + 1) * P);
+                assert!(a.next((n + 1) * P).0.is_empty());
+            }
+            // One side hears nothing at all.
+            let (mut n, mut sent) = (14, Vec::new());
+            while sent.is_empty() {
+                let list = if n % 2 == side { pota("N0AA").to_vec() } else { Vec::new() };
+                a.heard(n, &list, (n + 1) * P);
+                n += 1;
+                sent = a.next(n * P).0;
+                assert!(n < 18, "side {side}");
+            }
+            assert_eq!((sent[0].text.as_str(), n % 2), ("N0AA K1ABC FN42", 1 - side));
+            a.sent(n * P + 13_000);
+            a.heard(n + 1, &[heard("K1ABC N0AA R-05", -9)], (n + 2) * P);
+            a.next((n + 2) * P);
+            a.sent((n + 2) * P + 13_000);
+            a.next((n + 4) * P);
+            assert!(a.enabled() && a.status().contacts.is_empty(), "goes on listening");
+            assert_eq!(a.set_pota(false, (n + 5) * P).unwrap(), [Event::Stopped("Auto work POTA is off".into())]);
+            assert!(!a.enabled());
+        }
+        // Stopping switches it off, and so does changing band.
+        for change_band in [false, true] {
+            let mut a = three();
+            a.set_pota(true, 0).unwrap();
+            if change_band { a.clear() } else { a.stop() }
+            assert!(!a.enabled() && !a.status().pota);
+        }
+        // Each of the two goes on without the other.
+        let mut a = three();
+        a.set_auto(true, 0).unwrap();
+        a.set_pota(true, 0).unwrap();
+        assert!(a.set_auto(false, 0).unwrap().is_empty() && a.enabled());
+        a.set_auto(true, 0).unwrap();
+        assert!(a.set_pota(false, 0).unwrap().is_empty() && a.enabled());
+    }
+
     #[test]
     fn cq_mode_calls_pota_stations() {
         let pota = |call: &str, snr_db: i32, freq_hz: u32| Heard { freq_hz, ..heard(&format!("CQ POTA {call} EN10"), snr_db) };
         let mut a = three();
-        a.set_pota(true);
+        a.set_pota(true, 0).unwrap();
         a.set_worked(Some(["W1OLD".to_string()].into()));
         a.call_cq(true, "", 0).unwrap();
         a.next(0);
@@ -1729,7 +1788,7 @@ mod tests {
 
         // Nobody is called if the log cannot tell who was worked.
         let mut a = three();
-        a.set_pota(true);
+        a.set_pota(true, 0).unwrap();
         a.set_worked(None);
         a.call_cq(true, "", 0).unwrap();
         a.heard(1, &list[..3], 2 * P);

@@ -308,7 +308,7 @@ impl Simulation {
         let logger = UdpSocket::bind("127.0.0.1:0").unwrap();
         logger.set_nonblocking(true).unwrap();
         let log_address = logger.local_addr().unwrap().to_string();
-        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), pota_session: "48213".into(), auto_pota: faults.they_are_in_parks, ..Default::default() };
+        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), pota_session: "48213".into(), ..Default::default() };
         let controls = Controls { settings, rx_hz: 1200, tx_hz: 1700 };
         let background = receiver::start(Default::default(), controls.clone(), folder.join("log.adi"), Some(radio));
         background.send(Command::Configure(controls));
@@ -407,7 +407,7 @@ enum Then {
     /// Send this CQ message again.
     Cq(&'static str),
     Stop,
-    /// Listen, with auto answer on.
+    /// Listen, with auto answer or Auto work POTA on.
     Listen,
 }
 
@@ -427,7 +427,7 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], then: Then) {
             s.send(Command::Stop);
         }
         Then::Stop => s.wait_problem(40, "Contact complete"),
-        Then::Listen => s.wait(40, "nobody left", |e| matches!(e, Event::Qso(q) if q.contacts.is_empty() && q.enabled && q.auto).then_some(())),
+        Then::Listen => s.wait(40, "nobody left", |e| matches!(e, Event::Qso(q) if q.contacts.is_empty() && q.enabled && (q.auto || q.pota)).then_some(())),
     }
     let count = s.shared.keying.lock().unwrap().len();
     thread::sleep(Duration::from_millis(2 * u64::from(s.mode.period_ms()) + 500));
@@ -435,7 +435,9 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], then: Then) {
     s.check_keying();
     let decoded = s.shared.decoded.lock().unwrap();
     println!("they decoded: {decoded:?}");
-    assert!(decoded.iter().all(|(_, dt)| dt.abs() < 0.15), "badly timed");
+    // The decoder now and then finds a message in the noise, which is not ours.
+    let ours: Vec<_> = decoded.iter().filter(|(m, _)| m.contains("K1ABC")).collect();
+    assert!(ours.len() >= calls.len() && ours.iter().all(|(_, dt)| dt.abs() < 0.15), "badly timed");
     let file = Logbook::new(s.folder.join("log.adi"));
     let ours: Vec<_> = file.contacts().unwrap().into_iter().map(|c| c.0).collect();
     let (database, copied) = Database::open(&s.folder.join("log.sqlite"), &file).unwrap();
@@ -468,7 +470,8 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], then: Then) {
     assert_eq!((logged.len(), adif.len()), (1, 1), "sent again");
     if matches!(then, Then::Listen) {
         s.send(Command::AutoAnswer(false));
-        s.wait_problem(2, "Auto answer is off");
+        s.send(Command::AutoPota(false));
+        s.wait_problem(2, " is off");
         thread::sleep(Duration::from_millis(500));
     }
     let commands = s.shared.commands.lock().unwrap();
@@ -498,8 +501,19 @@ fn three_stations_answer_cq() {
 fn cq_mode_works_pota_stations() {
     let faults = Faults { they_are_in_parks: true, ..Default::default() };
     let s = Simulation::start("parks", Mode::Ft8, "W9XYZ N0AA", false, true, faults);
+    s.send(Command::AutoPota(true));
     s.send(Command::CallCq { first: false, tag: "" });
     check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700)], Then::Cq("CQ K1ABC FN42"));
+}
+
+/// Auto work POTA with nothing else on, in both the even and odd periods.
+#[test]
+#[ignore = "takes about two minutes"]
+fn pota_stations_are_worked() {
+    let faults = Faults { they_are_in_parks: true, ..Default::default() };
+    let s = Simulation::start("pota", Mode::Ft4, "W9XYZ N0AA G4ABC", false, true, faults);
+    s.send(Command::AutoPota(true));
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Listen);
 }
 
 /// The program chooses them itself, from both the even and odd periods.

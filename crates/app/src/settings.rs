@@ -16,8 +16,6 @@ pub struct Settings {
     pub park: String,
     /// A whole number the operator chose for this activation; may be empty.
     pub pota_session: String,
-    /// In CQ mode and with auto answer, call stations calling CQ POTA.
-    pub auto_pota: bool,
     pub psk_reporter: bool,
     /// Where to send log messages: a computer, or a network's broadcast
     /// address. Empty means do not send.
@@ -41,7 +39,6 @@ impl Default for Settings {
             antenna: String::new(),
             park: String::new(),
             pota_session: String::new(),
-            auto_pota: false,
             psk_reporter: false,
             log_address: String::new(),
             power: 10,
@@ -92,8 +89,8 @@ impl Settings {
     fn text(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!(
-            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npark = {}\npota_session = {}\nauto_pota = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
-            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna), clean(&self.park), clean(&self.pota_session), self.auto_pota,
+            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npark = {}\npota_session = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
+            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna), clean(&self.park), clean(&self.pota_session),
             self.psk_reporter, clean(&self.log_address), self.power, self.signals, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
         )
     }
@@ -109,7 +106,6 @@ impl Settings {
                 "antenna" => s.antenna = value.into(),
                 "park" => s.park = value.into(),
                 "pota_session" => s.pota_session = value.into(),
-                "auto_pota" => s.auto_pota = value == "true",
                 "psk_reporter" => s.psk_reporter = value == "true",
                 "log_address" => s.log_address = value.into(),
                 "power" => s.power = value.parse().unwrap_or(10).min(100),
@@ -165,7 +161,6 @@ mod tests {
             antenna: "Dipole = 10 m up".into(),
             park: "US-1234".into(),
             pota_session: "48213".into(),
-            auto_pota: true,
             psk_reporter: true,
             log_address: "192.168.1.255".into(),
             power: 25,

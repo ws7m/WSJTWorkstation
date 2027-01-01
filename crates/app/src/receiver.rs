@@ -66,6 +66,8 @@ pub enum Command {
     CallCq { first: bool, tag: &'static str },
     /// Work every station calling CQ that was not worked recently, or stop that.
     AutoAnswer(bool),
+    /// The same for stations calling CQ POTA.
+    AutoPota(bool),
     /// Reply to a decoded message from the period starting at `start_ms`.
     Answer { start_ms: u64, heard: Heard },
     /// Work all these stations, given as in `Answer`, along with any others.
@@ -387,6 +389,7 @@ impl Link {
                 }
                 Ok(Command::CallCq { first, tag }) => self.engine.call_cq(first, tag, now),
                 Ok(Command::AutoAnswer(on)) => self.engine.set_auto(on, now).map(|events| self.handle(events)),
+                Ok(Command::AutoPota(on)) => self.engine.set_pota(on, now).map(|events| self.handle(events)),
                 Ok(Command::Answer { start_ms, heard }) => self.engine.answer(start_ms / self.period_ms(), &heard, now),
                 Ok(Command::Work(list)) => {
                     let period_ms = self.period_ms();
@@ -644,7 +647,6 @@ impl Link {
             periods.set(self.mode(), dial.0);
             let highest = highest_tx_hz(radio).map_or(MAX_HZ as u32, |h| h.min(MAX_HZ as u32)).saturating_sub(100);
             self.engine.set_signals(self.controls.settings.signals, self.controls.tx_hz, highest);
-            self.engine.set_pota(self.controls.settings.auto_pota);
             while let Ok(d) = self.decoded.try_recv() {
                 if d.mode == self.mode() {
                     let period = d.start_ms / self.period_ms();
@@ -794,16 +796,13 @@ impl Link {
         if self.engine.chooses() {
             match self.worked() {
                 Ok(calls) => self.engine.set_worked(Some(calls)),
-                Err(e) if !self.engine.auto() => {
-                    self.engine.set_worked(None);
-                    self.out.send(Event::Problem(format!("Not calling POTA stations. Cannot read the log database: {e}")));
-                }
                 Err(e) => {
                     self.engine.set_worked(None);
                     // Without this it would work the same stations again and again.
-                    let events = self.engine.set_auto(false, now).unwrap_or_default();
+                    let mut events = self.engine.set_auto(false, now).unwrap_or_default();
+                    events.extend(self.engine.set_pota(false, now).unwrap_or_default());
                     self.handle(events);
-                    self.out.send(Event::Problem(format!("Auto answer is off. Cannot read the log database: {e}")));
+                    self.out.send(Event::Problem(format!("Auto answer and Auto work POTA are off. Cannot read the log database: {e}")));
                 }
             }
         }

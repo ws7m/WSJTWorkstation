@@ -581,10 +581,10 @@ impl App {
                 if ui.checkbox(&mut auto, "Auto answer").on_hover_text(tip).changed() {
                     self.send(Command::AutoAnswer(auto));
                 }
-                let tip = "While calling CQ or with Auto answer on, also work stations calling CQ POTA that were not worked on this band in the last 8 hours. This alone does not start transmitting.";
-                if ui.checkbox(&mut self.settings.auto_pota, "Auto work POTA").on_hover_text(tip).changed() {
-                    self.save();
-                    self.configure();
+                let mut pota = self.qso.pota;
+                let tip = "Listen for stations calling CQ POTA and work those not worked on this band in the last 8 hours, strongest first. Works alone, with Auto answer, or while calling CQ. STOP TX switches it off.";
+                if ui.checkbox(&mut pota, "Auto work POTA").on_hover_text(tip).changed() {
+                    self.send(Command::AutoPota(pota));
                 }
             });
             ui.separator();
@@ -597,6 +597,8 @@ impl App {
                 (RED, format!("SENDING  {}", join(self.sending.iter().map(|s| s.text.as_str()).collect())))
             } else if self.qso.enabled && next.is_empty() && self.qso.auto {
                 (AMBER, "Listening for stations to answer".into())
+            } else if self.qso.enabled && next.is_empty() && self.qso.pota {
+                (AMBER, "Listening for stations calling CQ POTA".into())
             } else if self.qso.enabled && next.is_empty() {
                 (AMBER, "Listening until the waiting stations are free".into())
             } else if self.qso.enabled {
@@ -833,7 +835,6 @@ impl App {
             s.waterfall_height = self.settings.waterfall_height;
             s.power = self.settings.power;
             s.signals = self.settings.signals;
-            s.auto_pota = self.settings.auto_pota;
             self.settings = s;
             self.save();
             self.configure();
