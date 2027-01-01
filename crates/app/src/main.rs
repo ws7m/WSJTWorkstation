@@ -3,6 +3,7 @@
 mod bands;
 mod period;
 mod receiver;
+mod rig;
 mod save_dialog;
 mod settings;
 mod spectrum;
@@ -33,6 +34,7 @@ fn stay_awake() {}
 
 fn main() -> eframe::Result {
     flex::run_if_guard();
+    icom::run_if_guard();
     stay_awake();
     // "--screenshot <seconds> <file.png>" saves a picture of the window, then quits.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,7 +46,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([1100.0, 750.0]).with_min_inner_size([760.0, 480.0]),
+            .with_inner_size([1100.0, 750.0]).with_min_inner_size([800.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(NAME, options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, screenshot)))))

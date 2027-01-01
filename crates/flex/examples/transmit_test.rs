@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{env, io};
 
-use flex::{DAX_RATE, FRAMES_PER_PACKET, Guard, Radio, audio_packet, parse_meters};
+use flex::{DAX_RATE, FRAMES_PER_PACKET, Radio, audio_packet, parse_meters};
 
 /// Refuse to run above this power setting.
 const MAX_POWER: u32 = 10;
@@ -104,7 +104,7 @@ fn main() -> io::Result<()> {
 
     let step = std::f32::consts::TAU / DAX_RATE as f32;
     let packets = SECONDS * u64::from(DAX_RATE) / FRAMES_PER_PACKET as u64;
-    radio.set_guard(Guard::start(radio.address())?);
+    radio.set_guard(flex::start_guard(radio.address())?);
     println!("transmitting for {SECONDS} seconds");
     let keyed = Keyed(&mut radio);
     keyed.0.set_transmit(true)?;

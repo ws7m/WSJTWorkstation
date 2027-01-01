@@ -72,6 +72,8 @@ cat >"$NEW/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>To use the radio, and to send contacts to your logging program.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>To receive the audio of an Icom radio, which arrives as a sound device.</string>
 </dict>
 </plist>
 PLIST

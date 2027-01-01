@@ -10,4 +10,5 @@ publish.workspace = true
 modem = { path = "../modem" }
 
 [dependencies]
+guard = { path = "../guard" }
 socket2 = { version = "0.5.10", features = ["all"] }

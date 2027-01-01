@@ -35,6 +35,30 @@ reach the radio. macOS may ask again after a new build. To run without making an
 
     cargo run --release -p workstation
 
+The app starts disconnected. Choose FlexRadio or Icom in Settings, save, and press Connect.
+If the radio is lost, the app keeps trying to get it back until you press Disconnect, which
+also stops transmitting at once. Changing the radio in Settings disconnects it.
+
+Settings keeps both radios, so changing between them is one choice.
+
+- **FlexRadio:** enter its IP address, or leave it blank to find the radio on the network.
+- **Icom:** only on a Mac, so far. It works through the
+  [SDR-Control](https://ham-radio-apps.com/sdr-control-for-icom/) program and its
+  CommonRadioAudio driver. In SDR-Control:
+  1. Open Tools → Common Radio Interface, switch on a CAT server that claims to be an
+     IC-7300, and let programs read, tune and transmit.
+  2. Open Radio → Audio Streaming. Turn on RX streaming to a device such as
+     CommonRadioAudio Out 1, and TX streaming from one such as CommonRadioAudio In 1.
+
+  In Settings here, enter SDR-Control's address (127.0.0.1 on the same computer), the
+  port of its CAT server, and the CI-V address. If that address is wrong, the app tries to
+  find the right one and shows it. For receive audio choose the "Out" device, and for transmit audio an
+  "In" device such as CommonRadioAudio In 1. The Power slider sets the radio's RF power.
+  SDR-Control does not pass on power and SWR readings, so the app shows neither, and does
+  not stop on high SWR. Set the radio's own transmit time limit as a last resort, since
+  the app cannot unkey the radio if SDR-Control itself fails. macOS asks to allow the microphone, which
+  is how it treats all arriving sound. It may ask again after a new build.
+
 If a Flex program such as SmartSDR or AetherSDR is open, the app uses the slice that
 has a DAX channel. If none is open, it makes its own slice. Settings are kept in
 `~/Library/Application Support/WSJT-Workstation/settings.txt`, and every contact in

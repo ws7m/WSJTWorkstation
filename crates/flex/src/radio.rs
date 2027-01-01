@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::AUDIO_PORT;
-use crate::guard::Guard;
+use ::guard::Guard;
 use socket2::{Domain, Protocol, Socket, Type};
 
 const COMMAND_PORT: u16 = 4992;

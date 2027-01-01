@@ -1,16 +1,46 @@
 //! Settings, kept in a small text file of "name = value" lines.
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::{env, fs, io};
 
 use modem::Mode;
 
+/// The kinds of radio we can be told to use.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RadioKind {
+    #[default]
+    Flex,
+    /// Through the SDR-Control program.
+    Icom,
+}
+
+impl RadioKind {
+    pub const ALL: [RadioKind; 2] = [RadioKind::Flex, RadioKind::Icom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RadioKind::Flex => "FlexRadio",
+            RadioKind::Icom => "Icom",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub call: String,
     pub grid: String,
-    /// Radio address; empty means find it on the network.
-    pub radio_ip: String,
+    pub radio: RadioKind,
+    /// Address of the Flex; empty means find it on the network.
+    pub flex_ip: String,
+    /// Where SDR-Control takes CI-V commands for the Icom.
+    pub icom_ip: String,
+    pub icom_port: String,
+    /// The Icom's CI-V address, in hex.
+    pub icom_civ: String,
+    /// Sound devices for the Icom, by name.
+    pub icom_audio_in: String,
+    pub icom_audio_out: String,
     pub antenna: String,
     /// The POTA park we are in, added to every contact logged; may be empty.
     pub park: String,
@@ -35,7 +65,13 @@ impl Default for Settings {
         Settings {
             call: String::new(),
             grid: String::new(),
-            radio_ip: String::new(),
+            radio: RadioKind::Flex,
+            flex_ip: String::new(),
+            icom_ip: String::new(),
+            icom_port: String::new(),
+            icom_civ: String::new(),
+            icom_audio_in: String::new(),
+            icom_audio_out: String::new(),
             antenna: String::new(),
             park: String::new(),
             pota_session: String::new(),
@@ -81,6 +117,26 @@ impl Settings {
         fs::rename(new, file)
     }
 
+    /// What the connection depends on, for the radio in use.
+    pub fn connection(&self) -> (RadioKind, [&str; 5]) {
+        match self.radio {
+            RadioKind::Flex => (self.radio, [&self.flex_ip, "", "", "", ""]),
+            RadioKind::Icom => (self.radio, [&self.icom_ip, &self.icom_port, &self.icom_civ, &self.icom_audio_in, &self.icom_audio_out]),
+        }
+    }
+
+    /// Where to reach the Icom, and its CI-V address. Fails with what is missing.
+    pub fn icom(&self) -> Result<(SocketAddr, u8), String> {
+        let missing = |what: &str| format!("Enter the Icom's {what} in Settings");
+        let ip: IpAddr = self.icom_ip.parse().map_err(|_| missing("IP address"))?;
+        let port = Some(&self.icom_port).filter(|p| valid_port(p)).and_then(|p| p.parse().ok()).ok_or_else(|| missing("control port"))?;
+        let civ = Some(&self.icom_civ).filter(|a| valid_civ(a)).and_then(|a| u8::from_str_radix(a, 16).ok()).ok_or_else(|| missing("CI-V address"))?;
+        if self.icom_audio_in.is_empty() || self.icom_audio_out.is_empty() {
+            return Err(missing("receive and transmit audio devices"));
+        }
+        Ok((SocketAddr::new(ip, port), civ))
+    }
+
     /// The POTA session number, if one is entered.
     pub fn session(&self) -> Option<i64> {
         self.pota_session.parse().ok()
@@ -89,8 +145,9 @@ impl Settings {
     fn text(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!(
-            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npark = {}\npota_session = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
-            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna), clean(&self.park), clean(&self.pota_session),
+            "call = {}\ngrid = {}\nradio = {}\nradio_ip = {}\nicom_ip = {}\nicom_port = {}\nicom_civ = {}\nicom_audio_in = {}\nicom_audio_out = {}\nantenna = {}\npark = {}\npota_session = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
+            clean(&self.call), clean(&self.grid), self.radio.name(), clean(&self.flex_ip), clean(&self.icom_ip), clean(&self.icom_port), clean(&self.icom_civ),
+            clean(&self.icom_audio_in), clean(&self.icom_audio_out), clean(&self.antenna), clean(&self.park), clean(&self.pota_session),
             self.psk_reporter, clean(&self.log_address), self.power, self.signals, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
         )
     }
@@ -102,7 +159,13 @@ impl Settings {
             match name.trim() {
                 "call" => s.call = value.into(),
                 "grid" => s.grid = value.into(),
-                "radio_ip" => s.radio_ip = value.into(),
+                "radio" => s.radio = RadioKind::ALL.into_iter().find(|k| k.name() == value).unwrap_or_default(),
+                "radio_ip" => s.flex_ip = value.into(), // its name from before there was a choice
+                "icom_ip" => s.icom_ip = value.into(),
+                "icom_port" => s.icom_port = value.into(),
+                "icom_civ" => s.icom_civ = value.into(),
+                "icom_audio_in" => s.icom_audio_in = value.into(),
+                "icom_audio_out" => s.icom_audio_out = value.into(),
                 "antenna" => s.antenna = value.into(),
                 "park" => s.park = value.into(),
                 "pota_session" => s.pota_session = value.into(),
@@ -124,6 +187,21 @@ pub fn valid_call(c: &str) -> bool {
     (3..=11).contains(&c.len())
         && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'/')
         && c.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// An IP address, with or without a port.
+pub fn valid_address(a: &str) -> bool {
+    a.parse::<IpAddr>().is_ok() || a.parse::<SocketAddr>().is_ok()
+}
+
+/// A port number, 1 to 65535.
+pub fn valid_port(p: &str) -> bool {
+    p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
+}
+
+/// A radio's CI-V address: two hex digits, 01 to DF.
+pub fn valid_civ(a: &str) -> bool {
+    a.len() == 2 && a.bytes().all(|b| b.is_ascii_hexdigit()) && u8::from_str_radix(a, 16).is_ok_and(|n| (0x01..=0xDF).contains(&n))
 }
 
 /// A POTA park reference such as "US-1234".
@@ -158,6 +236,13 @@ mod tests {
         let s = Settings {
             call: "K1ABC".into(),
             grid: "FN42ab".into(),
+            radio: RadioKind::Icom,
+            flex_ip: "192.168.1.50".into(),
+            icom_ip: "127.0.0.1".into(),
+            icom_port: "40002".into(),
+            icom_civ: "94".into(),
+            icom_audio_in: "Radio In".into(),
+            icom_audio_out: "Radio Out".into(),
             antenna: "Dipole = 10 m up".into(),
             park: "US-1234".into(),
             pota_session: "48213".into(),
@@ -171,6 +256,25 @@ mod tests {
         };
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(Settings::parse("junk\ncall="), Settings::default());
+        // From before there was a choice of radio.
+        let old = Settings::parse("radio_ip = 192.168.1.50");
+        assert_eq!((old.radio, old.flex_ip.as_str()), (RadioKind::Flex, "192.168.1.50"));
+    }
+
+    #[test]
+    fn says_what_the_icom_needs() {
+        let mut s = Settings::default();
+        let lacks = |s: &Settings, what: &str| assert!(s.icom().is_err_and(|e| e.contains(what)), "{what}");
+        lacks(&s, "IP address");
+        s.icom_ip = "127.0.0.1".into();
+        lacks(&s, "control port");
+        s.icom_port = "40002".into();
+        lacks(&s, "CI-V address");
+        s.icom_civ = "B6".into();
+        s.icom_audio_in = "Radio In".into();
+        lacks(&s, "audio devices");
+        s.icom_audio_out = "Radio Out".into();
+        assert_eq!(s.icom(), Ok((([127, 0, 0, 1], 40002).into(), 0xB6)));
     }
 
     #[test]
@@ -180,6 +284,11 @@ mod tests {
         assert!(valid_park("US-1234") && valid_park("US-12345") && valid_park("3D2-0001"));
         assert!(valid_session("0") && valid_session(&"9".repeat(18)));
         assert!(["", "-1", "1.5", "12a", &"9".repeat(19)].iter().all(|s| !valid_session(s)));
+        assert!(["1", "50002", "65535"].iter().all(|p| valid_port(p)));
+        assert!(["", "0", "65536", "+80", "-1", "8.0", "x"].iter().all(|p| !valid_port(p)));
+        assert!(["94", "a2", "01", "DF"].iter().all(|a| valid_civ(a)));
+        assert!(["", "9", "94h", "0x94", "00", "E0", "+4", "GG"].iter().all(|a| !valid_civ(a)));
+        assert!(valid_address("10.0.0.5") && valid_address("127.0.0.1:4532") && !valid_address("10.0.0") && !valid_address("radio"));
         assert!(["", "US1234", "US-123", "us-1234", "US-1234,US-5678"].iter().all(|p| !valid_park(p)));
     }
 }

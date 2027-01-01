@@ -3,12 +3,12 @@
 //!
 //!   cargo test --release -p workstation -- --ignored
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
@@ -19,7 +19,7 @@ use qso::{Engine, Finished, Heard};
 
 use crate::period::Periods;
 use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
-use crate::settings::Settings;
+use crate::settings::{RadioKind, Settings};
 use crate::transmit::start_delay_ms;
 
 const RX_STREAM: u32 = 0x0400_0001;
@@ -38,6 +38,8 @@ struct Faults {
     they_are_in_parks: bool,
     /// The first station calls us, though we have not called CQ.
     first_calls_us: bool,
+    /// Not a fault: the radio is an Icom.
+    icom: bool,
 }
 
 #[derive(Default)]
@@ -56,6 +58,7 @@ struct Shared {
 
 struct Simulation {
     shared: Arc<Shared>,
+    icom: Option<Arc<icom::simulated::Simulated>>,
     background: Option<Background>,
     folder: PathBuf,
     mode: Mode,
@@ -287,6 +290,34 @@ fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: Pat
     }
 }
 
+/// Passes sound between the simulated air, which expects a Flex, and the sound
+/// devices of an Icom.
+fn icom_sound(air: SocketAddr, shared: &Arc<Shared>, name: &str) {
+    let (received, played) = (ring(&format!("Simulated {name} Out")), ring(&format!("Simulated {name} In")));
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    shared.udp_port.store(socket.local_addr().unwrap().port(), SeqCst);
+    let (from_air, shared) = (socket.try_clone().unwrap(), shared.clone());
+    thread::spawn(move || {
+        let (mut buf, mut last) = ([0u8; 9000], 0.0);
+        while let Ok(n) = from_air.recv(&mut buf) {
+            let Some(p) = parse_audio(&buf[..n]).filter(|p| p.stream == RX_STREAM) else { continue };
+            received.write(p.samples.iter().flat_map(|v| [(std::mem::replace(&mut last, *v) + v) / 2.0, *v]));
+        }
+    });
+    thread::spawn(move || {
+        let (start, mut halver) = (Instant::now(), Halver::default());
+        for n in 0u64.. {
+            thread::sleep(Duration::from_secs_f64((n * 256) as f64 / 48_000.0).saturating_sub(start.elapsed()));
+            let sound: Vec<f32> = (0..256).map(|_| played.take().unwrap_or(0.0)).collect();
+            let sound = halver.process(&sound);
+            // All of it while transmitting, and otherwise only what should not be.
+            if shared.keyed.load(SeqCst) || sound.iter().any(|v| *v != 0.0) {
+                let _ = socket.send_to(&audio_packet(TX_STREAM, (n % 16) as u8, &sound), air);
+            }
+        }
+    });
+}
+
 impl Simulation {
     fn start(name: &str, mode: Mode, their_calls: &'static str, answers_cq: bool, calls_cq: bool, faults: Faults) -> Simulation {
         let folder = env::temp_dir().join(format!("workstation-test-{}-{name}", std::process::id()));
@@ -302,21 +333,47 @@ impl Simulation {
                 thread::spawn(move || serve(c.unwrap(), &s, faults));
             }
         });
+        let radio_sound = udp.local_addr().unwrap();
         let (s, f) = (shared.clone(), folder.clone());
         thread::spawn(move || air(&udp, &s, faults, mode, f, their_calls, answers_cq, calls_cq));
 
         let logger = UdpSocket::bind("127.0.0.1:0").unwrap();
         logger.set_nonblocking(true).unwrap();
         let log_address = logger.local_addr().unwrap().to_string();
-        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), pota_session: "48213".into(), ..Default::default() };
+        let mut settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), pota_session: "48213".into(), ..Default::default() };
+        let icom = faults.icom.then(|| {
+            let icom = icom::simulated::Simulated::start(0xB6);
+            icom.turn_dial(DIAL_HZ);
+            icom.choose_data_mode();
+            let s = shared.clone();
+            icom.state().on_key = Some(Box::new(move |on| {
+                s.keyed.store(on, SeqCst);
+                s.keying.lock().unwrap().push((on, now_ms()));
+            }));
+            icom_sound(radio_sound, &shared, name);
+            settings.radio = RadioKind::Icom;
+            (settings.icom_ip, settings.icom_port) = (icom.address.ip().to_string(), icom.address.port().to_string());
+            settings.icom_civ = "B6".into();
+            (settings.icom_audio_in, settings.icom_audio_out) = (format!("Simulated {name} Out"), format!("Simulated {name} In"));
+            Arc::new(icom)
+        });
         let controls = Controls { settings, rx_hz: 1200, tx_hz: 1700 };
         let background = receiver::start(Default::default(), controls.clone(), folder.join("log.adi"), Some(radio));
         background.send(Command::Configure(controls));
-        Simulation { shared, background: Some(background), folder, mode, logger, most: Default::default(), rows: Default::default() }
+        thread::sleep(Duration::from_millis(500));
+        assert!(shared.commands.lock().unwrap().is_empty(), "connected without being asked");
+        background.send(Command::Connect);
+        let s = Simulation { shared, icom, background: Some(background), folder, mode, logger, most: Default::default(), rows: Default::default() };
+        s.wait_connected();
+        s
     }
 
     fn send(&self, c: Command) {
         self.background.as_ref().unwrap().send(c);
+    }
+
+    fn wait_connected(&self) {
+        self.wait(10, "connection", |e| matches!(e, Event::Connected { .. }).then_some(()));
     }
 
     /// Contacts the logging program was sent since the last time we asked, in
@@ -352,7 +409,7 @@ impl Simulation {
                 _ => {}
             }
             match &e {
-                Event::Problem(p) | Event::Disconnected { why: p } => println!("{s:6.2} [{what}] {p}"),
+                Event::Problem(p) | Event::Lost { why: p } => println!("{s:6.2} [{what}] {p}"),
                 Event::Sending(list) if !list.is_empty() => {
                     self.most.set(self.most.get().max(list.len()));
                     let list: Vec<_> = list.iter().map(|s| format!("{} at {}", s.text, s.freq_hz)).collect();
@@ -475,7 +532,7 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], then: Then) {
         thread::sleep(Duration::from_millis(500));
     }
     let commands = s.shared.commands.lock().unwrap();
-    assert!(commands.iter().any(|c| c == "transmit set dax=1") && commands.iter().any(|c| c.starts_with("stream remove")));
+    assert!(s.icom.is_some() || commands.iter().any(|c| c == "transmit set dax=1") && commands.iter().any(|c| c.starts_with("stream remove")));
 }
 
 #[test]
@@ -609,6 +666,261 @@ fn stops_at_once_and_when_closing() {
     s.check_keying();
 }
 
+/// Disconnecting stops a transmission, and lasts until we are asked to connect.
+#[test]
+#[ignore = "takes about a minute"]
+fn disconnects_and_connects_again() {
+    let s = Simulation::start("connect", Mode::Ft4, "W9XYZ", false, false, Faults::default());
+    let disconnected = |s: &Simulation| s.wait(2, "disconnection", |e| matches!(e, Event::Disconnected).then_some(()));
+    let stays_away = |s: &Simulation| {
+        thread::sleep(Duration::from_millis(200));
+        let count = s.shared.commands.lock().unwrap().len();
+        s.send(Command::CallCq { first: true, tag: "" });
+        s.send(Command::Tune(7_074_000));
+        thread::sleep(Duration::from_secs(5));
+        assert_eq!(s.shared.commands.lock().unwrap().len(), count, "used the radio");
+    };
+    s.send(Command::CallCq { first: true, tag: "" });
+    s.wait_sending(35);
+    thread::sleep(Duration::from_secs(1));
+    assert!(s.keyed());
+    let asked = Instant::now();
+    s.send(Command::Disconnect);
+    while s.keyed() {
+        assert!(asked.elapsed() < Duration::from_millis(200), "slow to stop");
+        thread::sleep(Duration::from_millis(1));
+    }
+    disconnected(&s);
+    stays_away(&s);
+
+    // Nothing asked for while disconnected happens now.
+    s.send(Command::Connect);
+    s.wait_connected();
+    thread::sleep(Duration::from_secs(16));
+    assert!(!s.keyed() && !s.shared.commands.lock().unwrap().iter().any(|c| c.contains("7.074")));
+
+    // Choosing another radio disconnects, and an Icom needs more settings.
+    let mut settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode: Mode::Ft4, radio: RadioKind::Icom, ..Default::default() };
+    let configure = |settings: &Settings| s.send(Command::Configure(Controls { settings: settings.clone(), rx_hz: 1200, tx_hz: 1700 }));
+    configure(&settings);
+    disconnected(&s);
+    s.send(Command::Connect);
+    s.wait_problem(2, "Enter the Icom's IP address in Settings");
+    stays_away(&s);
+    settings.radio = RadioKind::Flex;
+    configure(&settings);
+    s.send(Command::Connect);
+    s.wait_connected();
+    s.check_keying();
+}
+
+/// The simulated sound device of this name.
+fn ring(name: &str) -> Arc<sound::Ring> {
+    static RINGS: LazyLock<Mutex<HashMap<String, Arc<sound::Ring>>>> = LazyLock::new(Default::default);
+    RINGS.lock().unwrap().entry(name.into()).or_default().clone()
+}
+
+pub fn sound_input(name: &str) -> Option<sound::Input> {
+    name.starts_with("Simulated").then(|| sound::Input::simulated(ring(name), 48_000))
+}
+
+pub fn sound_output(name: &str) -> Option<sound::Output> {
+    name.starts_with("Simulated").then(|| sound::Output::simulated(ring(name), 48_000))
+}
+
+#[test]
+#[ignore = "takes about two minutes"]
+fn icom_works_three_stations() {
+    let s = Simulation::start("icom-three", Mode::Ft8, "W9XYZ N0AA G4ABC", true, false, Faults { icom: true, ..Default::default() });
+    s.send(Command::CallCq { first: true, tag: "" });
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Cq("CQ K1ABC FN42"));
+    assert_eq!(s.most.get(), 3, "signals at once");
+}
+
+#[test]
+#[ignore = "takes about a minute"]
+fn icom_answers_a_cq() {
+    let s = Simulation::start("icom-answer", Mode::Ft4, "W9XYZ", false, true, Faults { icom: true, ..Default::default() });
+    s.send(Command::AutoAnswer(true));
+    check_contacts(&s, &[("W9XYZ", 1200)], Then::Listen);
+}
+
+/// Every way an Icom transmission can end early.
+#[test]
+#[ignore = "takes about two minutes"]
+fn icom_stops() {
+    let mut s = Simulation::start("icom-stop", Mode::Ft4, "W9XYZ", false, false, Faults { icom: true, ..Default::default() });
+    let icom = s.icom.clone().unwrap();
+    let send_cq = |s: &Simulation| {
+        s.send(Command::CallCq { first: true, tag: "" });
+        s.wait_sending(20);
+        thread::sleep(Duration::from_secs(2));
+        assert!(s.keyed());
+    };
+    let unkeyed_within = |s: &Simulation, ms: u64| {
+        let asked = Instant::now();
+        while s.keyed() {
+            assert!(asked.elapsed() < Duration::from_millis(ms), "slow to stop");
+            thread::sleep(Duration::from_millis(1));
+        }
+        println!("stopped in {:?}", asked.elapsed());
+    };
+    let off = |s: &Simulation, text: &str| s.wait(5, text, |e| matches!(e, Event::TransmitOff(why) if why.contains(text)).then_some(()));
+    // The operator stops it, here or at the radio, or changes band.
+    send_cq(&s);
+    s.send(Command::Stop);
+    unkeyed_within(&s, 200);
+    send_cq(&s);
+    s.send(Command::Tune(7_047_500));
+    unkeyed_within(&s, 200);
+    assert_eq!(icom.frequency(), 7_047_500);
+    send_cq(&s);
+    icom.state().key(false);
+    off(&s, "stopped transmitting");
+    // Power is set while receiving, and the radio's own is shown.
+    s.send(Command::Power(35));
+    s.wait(3, "power", |e| matches!(e, Event::Power(35)).then_some(()));
+    // The radio refuses, or is in the wrong mode.
+    icom.state().refuses_to_transmit = true;
+    s.send(Command::CallCq { first: true, tag: "" });
+    s.wait(20, "refusal", |e| matches!(e, Event::TransmitOff(why) if why.contains("must let programs transmit")).then_some(()));
+    icom.state().refuses_to_transmit = false;
+    // Control is lost: stop as soon as it is back.
+    send_cq(&s);
+    icom.state().dead = true;
+    off(&s, "lost the radio");
+    assert!(s.keyed());
+    icom.state().dead = false;
+    unkeyed_within(&s, 4000);
+    s.wait_connected();
+    // Disconnecting, and closing the program.
+    send_cq(&s);
+    s.send(Command::Disconnect);
+    unkeyed_within(&s, 200);
+    s.wait(2, "disconnection", |e| matches!(e, Event::Disconnected).then_some(()));
+    s.send(Command::Connect);
+    s.wait_connected();
+    send_cq(&s);
+    s.background = None;
+    thread::sleep(Duration::from_millis(100));
+    assert!(!s.keyed() && !s.shared.stray_audio.load(SeqCst));
+}
+
+/// Receives with a simulated Icom.
+#[test]
+#[ignore = "takes about a minute"]
+fn receives_with_an_icom() {
+    let radio = icom::simulated::Simulated::start(0x94);
+    let folder = env::temp_dir().join(format!("workstation-test-{}-icom", process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    // Every FT4 period a station calls CQ, at 48 kHz. Silent until told.
+    let silent = Arc::new(AtomicBool::new(true));
+    let (quiet, work) = (silent.clone(), folder.join("encoder"));
+    fs::create_dir_all(&work).unwrap();
+    let e = Helper::start(&receiver::helper_path().unwrap(), &work).unwrap().encode(Mode::Ft4, "CQ W9XYZ EN37").unwrap();
+    let received = ring("Simulated Out");
+    thread::spawn(move || {
+        let signal = modem::synthesize(Mode::Ft4, &e.tones, 1200.0, 48_000);
+        let (start, start_ms) = (Instant::now(), now_ms());
+        let mut random = 1u32;
+        for n in 0u64.. {
+            thread::sleep(Duration::from_millis(n * 10).saturating_sub(start.elapsed()));
+            let first = (start_ms % 7500 + n * 10) % 7500 * 48;
+            let silent = quiet.load(SeqCst);
+            received.write((first..first + 480).map(|i| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                let noise = (random as f32 / u32::MAX as f32 - 0.5) * 0.02;
+                let their = (i as usize).checked_sub(start_delay_ms(Mode::Ft4) as usize * 48).and_then(|i| signal.get(i));
+                if silent { 0.0 } else { noise + 0.02 * their.copied().unwrap_or(0.0) }
+            }));
+        }
+    });
+
+    let mut settings = Settings {
+        call: "K1ABC".into(),
+        grid: "FN42ab".into(),
+        mode: Mode::Ft4,
+        radio: RadioKind::Icom,
+        icom_ip: radio.address.ip().to_string(),
+        icom_port: radio.address.port().to_string(),
+        icom_civ: "B6".into(),
+        icom_audio_in: "No Such Device".into(),
+        icom_audio_out: "Simulated In".into(),
+        ..Default::default()
+    };
+    let controls = |settings: &Settings| Controls { settings: settings.clone(), rx_hz: 1200, tx_hz: 1700 };
+    let background = receiver::start(Default::default(), controls(&settings), folder.join("log.adi"), None);
+    let wait = |seconds: u64, what: &str, pick: &mut dyn FnMut(&Event) -> bool| {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        while let Ok(e) = background.events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if let Event::Problem(p) | Event::Lost { why: p } = &e {
+                println!("[{what}] {p}");
+            }
+            if pick(&e) {
+                return;
+            }
+        }
+        panic!("timed out waiting for {what}");
+    };
+    let connect = |settings: &Settings| {
+        background.send(Command::Configure(controls(settings)));
+        background.send(Command::Connect);
+    };
+    // Mistakes in the settings are explained.
+    connect(&settings);
+    wait(10, "CI-V address", &mut |e| matches!(e, Event::Lost { why } if why.contains("uses 94")));
+    settings.icom_civ = "94".into();
+    connect(&settings);
+    wait(10, "device", &mut |e| matches!(e, Event::Lost { why } if why.contains("No Such Device")));
+    settings.icom_audio_in = "Simulated Out".into();
+    connect(&settings);
+    wait(10, "connection", &mut |e| matches!(e, Event::Connected { radio } if radio == "Icom 94"));
+    wait(3, "dial", &mut |e| matches!(e, Event::Dial { hz: 14_200_000, radio_mode, needs: Some("USB-D") } if radio_mode == "LSB"));
+    wait(3, "power", &mut |e| matches!(e, Event::Power(50)));
+    wait(10, "silence", &mut |e| matches!(e, Event::Problem(p) if p.contains("Only silence")));
+
+    silent.store(false, SeqCst);
+    background.send(Command::Tune(14_080_000));
+    background.send(Command::Power(20));
+    let (mut dial, mut power) = (false, false);
+    wait(3, "changes", &mut |e| {
+        dial |= matches!(e, Event::Dial { hz: 14_080_000, radio_mode, needs: None } if radio_mode == "USB-D");
+        power |= matches!(e, Event::Power(20));
+        dial && power
+    });
+    assert_eq!(radio.frequency(), 14_080_000);
+    let (mut decodes, mut peak) = (0, 0);
+    wait(35, "decodes", &mut |e| {
+        match e {
+            Event::Row(row) => {
+                let top = (0..row.len()).max_by(|a, b| row[*a].total_cmp(&row[*b])).unwrap();
+                peak += usize::from((1190..1290).contains(&(top * 4000 / (row.len() - 1))));
+            }
+            Event::Decodes { dial_hz, list, .. } => {
+                println!("{:?}", list.iter().map(|d| (&d.message, d.snr_db, d.dt_s, d.freq_hz)).collect::<Vec<_>>());
+                assert!(list.iter().any(|d| d.message == "CQ W9XYZ EN37" && d.dt_s.abs() < 0.3 && d.freq_hz.abs_diff(1200) < 5));
+                assert_eq!(*dial_hz, 14_080_000);
+                decodes += 1;
+            }
+            _ => {}
+        }
+        decodes == 3
+    });
+    assert!(peak > 50, "the signal shows in only {peak} waterfall rows");
+
+    // The dial is followed.
+    radio.turn_dial(7_047_500);
+    wait(3, "dial", &mut |e| matches!(e, Event::Dial { hz: 7_047_500, .. }));
+    background.send(Command::Disconnect);
+    wait(3, "disconnection", &mut |e| matches!(e, Event::Disconnected));
+    assert!(!radio.state().has_transmitted && ring("Simulated In").is_empty());
+    drop(background);
+    let _ = fs::remove_dir_all(receiver::work_folder(&folder.join("log.adi")));
+    let _ = fs::remove_dir_all(&folder);
+}
+
 #[test]
 #[ignore = "takes about a minute"]
 fn stops_on_high_swr() {
@@ -664,22 +976,26 @@ const RADIO: &str = "WORKSTATION_TEST_RADIO";
 const FAILURE: &str = "WORKSTATION_TEST_FAILURE";
 
 /// This test program run again, doing just one of its "tests".
-fn copy_of_self(test: &str, radio: SocketAddr) -> process::Command {
+fn copy_of_self(test: &str, radio: &str) -> process::Command {
     let mut c = process::Command::new(env::current_exe().unwrap());
-    c.args(["--exact", test, "--ignored", "--nocapture"]).env(RADIO, radio.to_string());
+    c.args(["--exact", test, "--ignored", "--nocapture"]).env(RADIO, radio);
     c
 }
 
 /// A guard for tests, where the program itself is the test runner.
-pub fn guard(radio: SocketAddr) -> std::io::Result<flex::Guard> {
-    flex::Guard::start_with(copy_of_self("simulation::guard_process", radio))
+/// `radio` is the address, and for an Icom a space and the CI-V address.
+pub fn guard(radio: String) -> std::io::Result<::guard::Guard> {
+    ::guard::Guard::start_with(copy_of_self("simulation::guard_process", &radio))
 }
 
 #[test]
 #[ignore = "not a test: started by the others"]
 fn guard_process() {
     if let Ok(radio) = env::var(RADIO) {
-        flex::run_guard(radio.parse().unwrap()).unwrap();
+        match radio.split_once(' ') {
+            Some((address, civ)) => icom::run_guard(address.parse().unwrap(), civ.parse().unwrap()).unwrap(),
+            None => flex::run_guard(radio.parse().unwrap()).unwrap(),
+        }
     }
 }
 
@@ -687,21 +1003,46 @@ fn guard_process() {
 #[ignore = "not a test: started by the others"]
 fn failing_program() {
     let Ok(address) = env::var(RADIO) else { return };
+    let fail = || match env::var(FAILURE).unwrap().as_str() {
+        "crash" => process::abort(),
+        "freeze" => {
+            thread::sleep(Duration::from_secs(20));
+            false
+        }
+        other => other == "finish",
+    };
+    if let Some((to, civ)) = address.split_once(' ') {
+        let mut radio = icom::Radio::connect(to.parse().unwrap(), civ.parse().unwrap()).unwrap();
+        assert!(radio.set_transmit(true).is_err(), "keyed without a guard");
+        radio.set_guard(guard(address.clone()).unwrap());
+        radio.set_transmit(true).unwrap();
+        let mut work = |ms: u64| {
+            for _ in 0..ms / 250 {
+                assert!(radio.transmitting().unwrap()); // the guard must leave this alone
+                thread::sleep(Duration::from_millis(250));
+            }
+        };
+        work(3500);
+        if fail() {
+            radio.set_transmit(false).unwrap();
+            thread::sleep(Duration::from_secs(4));
+        } else {
+            work(20_000);
+        }
+        return;
+    }
     let address = address.parse().unwrap();
     let mut radio = flex::Radio::connect_to(address, 1).unwrap();
     assert!(radio.set_transmit(true).is_err(), "keyed without a guard");
-    radio.set_guard(guard(address).unwrap());
+    radio.set_guard(guard(address.to_string()).unwrap());
     radio.set_transmit(true).unwrap();
     radio.poll_for(Duration::from_millis(3500)).unwrap(); // the guard must leave this alone
-    match env::var(FAILURE).unwrap().as_str() {
-        "crash" => process::abort(),
-        "freeze" => thread::sleep(Duration::from_secs(20)),
-        "finish" => {
-            radio.set_transmit(false).unwrap();
-            thread::sleep(Duration::from_secs(4));
-        }
+    if fail() {
+        radio.set_transmit(false).unwrap();
+        thread::sleep(Duration::from_secs(4));
+    } else {
         // "terminal closed" and "kill" come from outside
-        _ => radio.poll_for(Duration::from_secs(20)).unwrap(),
+        radio.poll_for(Duration::from_secs(20)).unwrap();
     }
 }
 
@@ -710,7 +1051,7 @@ fn failing_program() {
 #[cfg(unix)]
 fn guard_unkeys_after_any_failure() {
     use std::os::unix::process::CommandExt;
-    let run = |failure: &'static str| {
+    let run = |(failure, is_icom): (&'static str, bool)| {
         thread::spawn(move || {
             let shared = Arc::new(Shared::default());
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -722,7 +1063,11 @@ fn guard_unkeys_after_any_failure() {
                     thread::spawn(move || serve(c.unwrap(), &s, Faults::default()));
                 }
             });
-            let mut program = copy_of_self("simulation::failing_program", address);
+            let icom = icom::simulated::Simulated::start(0xB6);
+            let s = shared.clone();
+            icom.state().on_key = Some(Box::new(move |on| s.keyed.store(on, SeqCst)));
+            let radio = if is_icom { format!("{} {}", icom.address, 0xB6) } else { address.to_string() };
+            let mut program = copy_of_self("simulation::failing_program", &radio);
             let mut program = program.env(FAILURE, failure).process_group(0).spawn().unwrap();
             let end = Instant::now() + Duration::from_secs(10);
             while !shared.keyed.load(SeqCst) {
@@ -746,16 +1091,16 @@ fn guard_unkeys_after_any_failure() {
                 assert!(keyed.elapsed() < Duration::from_secs(9), "{failure}: LEFT TRANSMITTING");
                 thread::sleep(Duration::from_millis(5));
             }
-            println!("{failure}: unkeyed {:.2} s after keying", keyed.elapsed().as_secs_f32());
+            println!("{failure}, Icom {is_icom}: unkeyed {:.2} s after keying", keyed.elapsed().as_secs_f32());
             if failure == "finish" {
                 thread::sleep(Duration::from_secs(4));
                 let offs = shared.commands.lock().unwrap().iter().filter(|c| *c == "xmit 0").count();
-                assert_eq!(offs, 1, "the guard acted without need");
+                assert_eq!(offs, usize::from(!is_icom), "the guard acted without need");
             }
             let _ = program.kill();
             let _ = program.wait();
         })
     };
-    let all: Vec<_> = ["crash", "freeze", "terminal closed", "kill", "finish"].map(run).into();
+    let all: Vec<_> = ["crash", "freeze", "terminal closed", "kill", "finish"].into_iter().flat_map(|f| [(f, false), (f, true)]).map(run).collect();
     all.into_iter().for_each(|t| t.join().unwrap());
 }

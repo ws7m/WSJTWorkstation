@@ -1,15 +1,13 @@
 //! Sends one transmission's audio to the radio at the right moment.
 
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use flex::{AudioSocket, DAX_RATE, FRAMES_PER_PACKET, audio_packet};
 use modem::Mode;
 
-/// Audio is sent this far ahead, to ride out small delays.
-const LEAD: Duration = Duration::from_millis(40);
 /// Leaves the radio a little below full scale.
 const LEVEL: f32 = 0.9;
 
@@ -21,6 +19,19 @@ pub fn start_delay_ms(mode: Mode) -> u64 {
         Mode::Ft4 | Mode::Ft8 => 500,
         Mode::Wspr => 1000,
     }
+}
+
+/// How a radio takes its audio.
+#[derive(Clone, Copy)]
+pub struct Pace {
+    /// Samples per second.
+    pub rate: u32,
+    /// Samples to send at a time.
+    pub chunk: usize,
+    /// Audio is sent this far ahead, to ride out small delays.
+    pub lead: Duration,
+    /// Time the radio needs to play the last of it.
+    pub tail: Duration,
 }
 
 /// A transmission in progress. Dropping it stops the audio.
@@ -56,47 +67,48 @@ pub fn combine(signals: Vec<Vec<f32>>) -> Vec<f32> {
 
 /// Fit a signal to the clock: add silence if it starts `wait_ms` from now, or
 /// leave out the part that should already have been sent.
-fn align(mut signal: Vec<f32>, wait_ms: i64) -> Vec<f32> {
-    let samples = (wait_ms.unsigned_abs() * u64::from(DAX_RATE) / 1000) as usize;
+fn align(mut signal: Vec<f32>, wait_ms: i64, pace: Pace) -> Vec<f32> {
+    let samples = (wait_ms.unsigned_abs() * u64::from(pace.rate) / 1000) as usize;
     signal.iter_mut().for_each(|s| *s *= LEVEL);
     if wait_ms >= 0 {
         signal.splice(0..0, std::iter::repeat_n(0.0, samples));
     } else {
         signal.drain(..samples.min(signal.len()));
         // Fade in, since a sudden start would splatter.
-        let fade = signal.len().min(240);
+        let fade = signal.len().min(pace.rate as usize / 100);
         for (i, s) in signal[..fade].iter_mut().enumerate() {
             *s *= i as f32 / fade as f32;
         }
     }
-    signal.resize(signal.len().next_multiple_of(FRAMES_PER_PACKET), 0.0);
+    signal.resize(signal.len().next_multiple_of(pace.chunk), 0.0);
     signal
 }
 
-/// Start sending. The radio must already be keyed.
-pub fn send(socket: AudioSocket, stream: u32, signal: Vec<f32>, wait_ms: i64) -> Sending {
-    let audio = align(signal, wait_ms);
+/// Start sending, by giving each piece of audio to `give` in time. The radio
+/// must already be keyed.
+pub fn send(pace: Pace, signal: Vec<f32>, wait_ms: i64, mut give: impl FnMut(&[f32]) -> io::Result<()> + Send + 'static) -> Sending {
+    let audio = align(signal, wait_ms, pace);
     let began = Instant::now();
-    let length = Duration::from_secs_f64(audio.len() as f64 / f64::from(DAX_RATE));
+    let length = Duration::from_secs_f64(audio.len() as f64 / f64::from(pace.rate));
     let sending = Sending {
         began,
-        limit: began + length + Duration::from_secs(1),
+        limit: began + length + pace.tail + Duration::from_secs(1),
         confirmed: false,
         stop: Arc::default(),
         done: Arc::default(),
     };
     let (stop, done) = (sending.stop.clone(), sending.done.clone());
     thread::spawn(move || {
-        for (n, samples) in audio.chunks(FRAMES_PER_PACKET).enumerate() {
-            let due = Duration::from_secs_f64((n * FRAMES_PER_PACKET) as f64 / f64::from(DAX_RATE));
-            thread::sleep((began + due).saturating_duration_since(Instant::now() + LEAD));
-            if stop.load(Ordering::Relaxed) || socket.send(&audio_packet(stream, (n % 16) as u8, samples)).is_err() {
+        for (n, samples) in audio.chunks(pace.chunk).enumerate() {
+            let due = Duration::from_secs_f64((n * pace.chunk) as f64 / f64::from(pace.rate));
+            thread::sleep((began + due).saturating_duration_since(Instant::now() + pace.lead));
+            if stop.load(Ordering::Relaxed) || give(samples).is_err() {
                 break;
             }
         }
         if !stop.load(Ordering::Relaxed) {
             // Let the radio play what it has.
-            thread::sleep((began + length + Duration::from_millis(60)).saturating_duration_since(Instant::now()));
+            thread::sleep((began + length + pace.tail).saturating_duration_since(Instant::now()));
         }
         done.store(true, Ordering::Relaxed);
     });
@@ -112,6 +124,7 @@ impl Sending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flex::DAX_RATE;
 
     #[test]
     fn combines_equally_without_clipping() {
@@ -130,12 +143,13 @@ mod tests {
 
     #[test]
     fn aligns_with_the_clock() {
-        let early = align(vec![1.0; 2400], 100);
+        let pace = Pace { rate: DAX_RATE, chunk: 128, lead: Duration::ZERO, tail: Duration::ZERO };
+        let early = align(vec![1.0; 2400], 100, pace);
         assert_eq!(early.iter().position(|s| *s > 0.0), Some(2400));
         assert_eq!(early.len(), 4864); // whole packets
-        let late = align(vec![1.0; 24_000], -500);
+        let late = align(vec![1.0; 24_000], -500, pace);
         assert_eq!(late.len(), 12_032);
         assert!(late[0] == 0.0 && late[1] < 0.01 && late[300] == LEVEL);
-        assert!(align(vec![1.0; 100], -500).is_empty());
+        assert!(align(vec![1.0; 100], -500, pace).is_empty());
     }
 }

@@ -13,11 +13,16 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.29.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 flex = { path = "../flex" }
+icom = { path = "../icom" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 logging = { path = "../logging" }
 modem = { path = "../modem" }
 qso = { path = "../qso" }
 rustfft = "6.4"
+sound = { path = "../sound" }
+
+[dev-dependencies]
+guard = { path = "../guard" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.5"

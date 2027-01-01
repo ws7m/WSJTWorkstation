@@ -169,12 +169,25 @@ Safety rules:
 - Limit drive power separately for amp in operate and amp in standby.
 - Check that multi-station signals stay clean through the amp as well as from the radio.
 
-## Icom (later)
+## Icom
 
 - Target the IC-7300 and the new IC-7110, which the owner expects to operate much like the IC-7300MK2.
 - No published IC-7110 specifications were found, so confirm its CI-V address, commands and audio connection when documentation is available.
 - Baseline: CI-V control and USB audio, which the IC-7300 family provides. The [IC-7300MK2](https://www.icomamerica.com/lineup/products/IC-7300MK2/) also has a LAN port; consider network operation later.
 - Keep per-model details, such as the CI-V address, in data rather than code.
+
+Decided by the operator (2027-01-01): reach the Icom through the SDR-Control program, for both control and audio.
+
+- **Control:** CI-V over TCP, to the "CAT" server in SDR-Control's Common Radio Interface, which claims to be an IC-7300. Frequency, mode, power, and transmit/receive can be read and set (`crates/icom`). The operator does not want Hamlib.
+- **Other ways considered:** the Common Radio Interface's own protocol (port 40100) is not published yet; its specification is being written. TCI (port 40001 in the manual's example) is public, and carries control and both audio directions in one connection, without sound devices. It is the best candidate if CI-V or the sound devices disappoint.
+- **Audio:** the CommonRadioAudio driver's sound devices, through Core Audio (`crates/sound`), which needs no added library. Other systems need their own version of that.
+- **Done:** receiving, waterfall, decoding, tuning and power, tested with a simulated Icom and on the operator's own radio. Transmitting the same way.
+- **Found with the real program (2027-01-01):** it answers at any CI-V address, and gives frequency, mode, data mode, power and transmit state. It refuses the SWR and power meters (15 12 and 15 11), so there is no stop on high SWR. The operator accepts this and relies on the radio's protection.
+- **Safety:** the guard process (`crates/guard`, shared with the Flex) unkeys the Icom over its own connection if the app crashes, freezes or is killed. If control is lost while transmitting, the app reconnects to unkey. Nothing can unkey the radio if SDR-Control itself fails, except the radio's transmit time limit.
+
+## Connecting
+
+Added at the operator's request (2027-01-01). The app starts disconnected, and the operator presses Connect. A lost radio is tried again until the operator disconnects. Nothing asked for while disconnected is done later. If the connection fails while transmitting, the app goes back to unkey the radio even after Disconnect.
 
 ## Design
 

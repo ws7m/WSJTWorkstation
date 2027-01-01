@@ -6,7 +6,7 @@ mod radio;
 mod vita;
 
 pub use audio::Halver;
-pub use guard::{Guard, run as run_guard, run_if_guard};
+pub use guard::{run as run_guard, run_if_guard, start as start_guard};
 pub use radio::{AudioSocket, Radio, Slice, State, discover, parse_fields};
 pub use vita::{AudioPacket, FRAMES_PER_PACKET, audio_packet, parse_audio, parse_meters};
 

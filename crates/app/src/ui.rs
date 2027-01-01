@@ -13,7 +13,7 @@ use qso::{Filter, Heard, MAX_SIGNALS, Parsed, Signal, Status, is_to, parse, desc
 use crate::bands::{BANDS, band_of, usual_freq};
 use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
 use crate::save_dialog::SaveDialog;
-use crate::settings::{self, Settings, valid_call, valid_grid, valid_park, valid_session};
+use crate::settings::{self, RadioKind, Settings, valid_address, valid_call, valid_civ, valid_grid, valid_park, valid_port, valid_session};
 use crate::spectrum::{BINS, MAX_HZ};
 
 /// Waterfall rows kept: about 40 seconds.
@@ -39,6 +39,20 @@ enum Click {
     Listen(u32),
     /// Work the station that sent the message with this position in `lines`.
     Work(usize),
+}
+
+/// How things stand with the radio.
+enum Connection {
+    Off,
+    /// Trying, and why the last try failed.
+    Trying(Option<String>),
+    On(String),
+}
+
+impl Connection {
+    fn is_on(&self) -> bool {
+        matches!(self, Connection::On(_))
+    }
 }
 
 pub struct App {
@@ -70,8 +84,9 @@ pub struct App {
     /// The contacts of the last 8 hours, oldest first.
     log: Vec<Qso>,
     dial_hz: u64,
-    radio_mode: String,
-    link: Result<String, String>,
+    /// What to tell the operator if the radio is in the wrong mode.
+    wrong_mode: Option<String>,
+    link: Connection,
     notice: Option<(String, Instant)>,
     /// The fault that switched transmitting off, until it is used again.
     fault: Option<String>,
@@ -113,8 +128,8 @@ impl App {
             swr: 1.0,
             log: Vec::new(),
             dial_hz: 0,
-            radio_mode: String::new(),
-            link: Err("connecting".into()),
+            wrong_mode: None,
+            link: Connection::Off,
             notice: None,
             fault: None,
             time_offset: None,
@@ -123,6 +138,9 @@ impl App {
             opened: Instant::now(),
         };
         app.configure();
+        if app.screenshot.is_some() {
+            app.send(Command::Connect);
+        }
         app
     }
 
@@ -170,10 +188,17 @@ impl App {
         let events: Vec<Event> = self.background.iter().flat_map(|b| b.events.try_iter()).collect();
         for event in events {
             match event {
-                Event::Connected { radio } => self.link = Ok(radio),
-                Event::Disconnected { why } => {
-                    self.link = Err(why);
+                Event::Connecting => self.link = Connection::Trying(None),
+                Event::Connected { radio } => self.link = Connection::On(radio),
+                Event::Lost { why } => {
+                    self.link = Connection::Trying(Some(why));
                     self.power = None;
+                }
+                Event::Disconnected => {
+                    self.link = Connection::Off;
+                    self.power = None;
+                    (self.dial_hz, self.wrong_mode) = (0, None);
+                    self.time_offset = None;
                 }
                 Event::Qso(status) => {
                     if status.enabled {
@@ -213,7 +238,10 @@ impl App {
                     let sent = if to.is_empty() { "not sent to a logging program".into() } else { format!("sent to {to}") };
                     self.notify(format!("Logged {}, {sent}", q.call));
                 }
-                Event::Dial { hz, radio_mode } => (self.dial_hz, self.radio_mode) = (hz, radio_mode),
+                Event::Dial { hz, radio_mode, needs } => {
+                    self.dial_hz = hz;
+                    self.wrong_mode = needs.map(|m| format!("The radio is in {radio_mode}. Choose a band to switch it to {m}."));
+                }
                 Event::Row(row) => {
                     self.row_count += 1;
                     self.rows.push_front(row);
@@ -251,7 +279,7 @@ impl App {
         ui.horizontal(|ui| {
             let band = band_of(self.dial_hz);
             let mut chosen = None;
-            ui.add_enabled_ui(self.link.is_ok(), |ui| {
+            ui.add_enabled_ui(self.link.is_on(), |ui| {
                 egui::ComboBox::from_id_salt("band").width(64.0).selected_text(band.unwrap_or("Band")).show_ui(ui, |ui| {
                     for (name, ..) in BANDS {
                         if let Some(hz) = usual_freq(name, self.settings.mode)
@@ -299,11 +327,33 @@ impl App {
                 if ui.button("Settings").clicked() && self.editing.is_none() {
                     self.editing = Some(self.settings.clone());
                 }
-                match &self.link {
-                    Ok(radio) => ui.colored_label(GREEN, radio),
-                    Err(_) => ui.colored_label(RED, "No radio"),
-                };
             });
+        });
+    }
+
+    /// The radio, and the most useful message. Always present, so the lists do
+    /// not jump when a message appears.
+    fn connection_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let off = matches!(self.link, Connection::Off);
+            let (text, tip, command) = if off {
+                ("Connect", "Connect to the radio chosen in Settings", Command::Connect)
+            } else {
+                ("Disconnect", "Stop transmitting and leave the radio", Command::Disconnect)
+            };
+            let text = RichText::new(text).strong();
+            let button = if off { egui::Button::new(text).fill(Color32::from_rgb(0, 92, 128)) } else { egui::Button::new(text) };
+            if ui.add(button).on_hover_text(tip).clicked() {
+                self.send(command);
+            }
+            match &self.link {
+                Connection::On(radio) => ui.colored_label(GREEN, radio),
+                Connection::Trying(_) => ui.colored_label(AMBER, format!("{}, connecting", self.settings.radio.name())),
+                Connection::Off => ui.weak(format!("{}, not connected", self.settings.radio.name())),
+            };
+            ui.separator();
+            let (color, text) = self.warning().unwrap_or((Color32::GRAY, "Receiving".into()));
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
         });
     }
 
@@ -350,17 +400,23 @@ impl App {
 
     /// The most useful message right now, if any.
     fn warning(&self) -> Option<(Color32, String)> {
-        if let Err(why) = &self.link {
-            return Some((RED, format!("Not receiving: {why}. Trying again.")));
+        if let Connection::Trying(why) = &self.link {
+            return Some(match why {
+                Some(why) => (RED, format!("Not receiving: {why}. Trying again.")),
+                None => (AMBER, "Connecting to the radio".into()),
+            });
         }
         if let Some((text, _)) = self.notice.as_ref().filter(|n| n.1.elapsed() < Duration::from_secs(15)) {
             return Some((AMBER, text.clone()));
         }
+        if !self.link.is_on() {
+            return Some((AMBER, "Press Connect, or choose the radio in Settings first.".into()));
+        }
         if let Some(fault) = &self.fault {
             return Some((RED, format!("{fault}. Press Resume or Call CQ to go on.")));
         }
-        if !matches!(self.radio_mode.as_str(), "" | "DIGU") {
-            return Some((AMBER, format!("The radio is in {}. Choose a band to switch it to DIGU.", self.radio_mode)));
+        if let Some(text) = &self.wrong_mode {
+            return Some((AMBER, text.clone()));
         }
         if let Some(dt) = self.time_offset.filter(|dt| dt.abs() > 0.7) {
             return Some((AMBER, format!("Signals are {dt:+.1} s off. Check this computer's clock.")));
@@ -563,7 +619,7 @@ impl App {
             if ui.add_sized([90.0, 28.0], stop).on_hover_text("Stop at once. Esc does the same.").clicked() {
                 self.send(Command::Stop);
             }
-            let ready = self.link.is_ok() && valid_call(&self.settings.call) && valid_grid(&self.settings.grid);
+            let ready = self.link.is_on() && valid_call(&self.settings.call) && valid_grid(&self.settings.grid);
             ui.add_enabled_ui(ready, |ui| {
                 if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX.").clicked() {
                     self.send(Command::CallCq { first: self.cq_first, tag: "" });
@@ -603,8 +659,8 @@ impl App {
                 (AMBER, "Listening until the waiting stations are free".into())
             } else if self.qso.enabled {
                 (AMBER, format!("Next ({}): {next}", if self.qso.first { "even" } else { "odd" }))
-            } else if self.link.is_err() {
-                (Color32::GRAY, "Transmit off. No radio".into())
+            } else if !self.link.is_on() {
+                (Color32::GRAY, "Transmit off. Not connected".into())
             } else if !ready {
                 (Color32::GRAY, "To transmit, enter your callsign and grid in Settings".into())
             } else if !next.is_empty() {
@@ -650,7 +706,10 @@ impl App {
                 ui.weak("unknown");
             }
             ui.separator();
-            if !self.sending.is_empty() {
+            if !self.sending.is_empty() && self.settings.radio == RadioKind::Icom {
+                // SDR-Control does not pass on its meters.
+                ui.colored_label(RED, "Transmitting");
+            } else if !self.sending.is_empty() {
                 ui.label(RichText::new(format!("{:5.1} W", self.watts)).monospace());
                 let color = if self.swr > 2.0 { RED } else { GREEN };
                 ui.label(RichText::new(format!("SWR {:.1}", self.swr)).monospace().color(color));
@@ -766,7 +825,7 @@ impl App {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(mut s) = self.editing.take() else { return };
         let (mut open, mut done) = (true, false);
-        egui::Window::new("Settings").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        egui::Window::new("Settings").open(&mut open).resizable(false).collapsible(false).vscroll(true).show(ctx, |ui| {
             egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("Callsign");
                 ui.text_edit_singleline(&mut s.call);
@@ -774,8 +833,37 @@ impl App {
                 ui.label("Grid (4 or 6 characters)");
                 ui.text_edit_singleline(&mut s.grid);
                 ui.end_row();
-                ui.label("Radio address");
-                ui.add(egui::TextEdit::singleline(&mut s.radio_ip).hint_text("Blank to find it"));
+                ui.label("Radio to connect to");
+                ui.horizontal(|ui| {
+                    for kind in RadioKind::ALL {
+                        ui.radio_value(&mut s.radio, kind, kind.name());
+                    }
+                });
+                ui.end_row();
+                ui.strong("FlexRadio");
+                ui.end_row();
+                ui.label("IP address");
+                ui.add(egui::TextEdit::singleline(&mut s.flex_ip).hint_text("Blank to find it"));
+                ui.end_row();
+                ui.strong("Icom");
+                ui.label(RichText::new("Through SDR-Control.").weak());
+                ui.end_row();
+                ui.label("IP address");
+                ui.add(egui::TextEdit::singleline(&mut s.icom_ip).hint_text("Where SDR-Control runs. 127.0.0.1 is here"));
+                ui.end_row();
+                ui.label("Control port");
+                ui.add(egui::TextEdit::singleline(&mut s.icom_port).hint_text("The port of SDR-Control's CAT server"));
+                ui.end_row();
+                ui.label("CI-V address (hex)");
+                ui.add(egui::TextEdit::singleline(&mut s.icom_civ).hint_text("Like 94, usual for an IC-7300"));
+                ui.end_row();
+                ui.label("Receive audio device");
+                device(ui, &mut s.icom_audio_in, sound::Direction::In, "Like CommonRadioAudio Out 1");
+                ui.end_row();
+                ui.label("Transmit audio device");
+                device(ui, &mut s.icom_audio_out, sound::Direction::Out, "Like CommonRadioAudio In 1");
+                ui.end_row();
+                ui.strong("Station");
                 ui.end_row();
                 ui.label("Antenna");
                 ui.add(egui::TextEdit::singleline(&mut s.antenna).hint_text("Optional, for PSK Reporter"));
@@ -801,7 +889,10 @@ impl App {
             s.call = s.call.trim().to_uppercase();
             s.park = s.park.trim().to_uppercase();
             s.pota_session = s.pota_session.trim().to_string();
-            s.radio_ip = s.radio_ip.trim().to_string();
+            for text in [&mut s.flex_ip, &mut s.icom_ip, &mut s.icom_port] {
+                *text = text.trim().to_string();
+            }
+            s.icom_civ = s.icom_civ.trim().to_uppercase();
             s.grid = s.grid.trim().chars().enumerate().map(|(i, c)| if i < 4 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
             let problem = if !s.call.is_empty() && !valid_call(&s.call) {
                 Some("Check the callsign.")
@@ -811,12 +902,15 @@ impl App {
                 Some("Check the POTA park. Example: US-1234.")
             } else if !s.pota_session.is_empty() && !valid_session(&s.pota_session) {
                 Some("Check the POTA session ID. It is a whole number, such as 48213.")
-            } else if !s.radio_ip.is_empty() && s.radio_ip.parse::<std::net::IpAddr>().is_err() {
-                Some("Check the radio address. Example: 192.168.1.50.")
-            } else if !s.log_address.is_empty()
-                && s.log_address.parse::<std::net::IpAddr>().is_err()
-                && s.log_address.parse::<std::net::SocketAddr>().is_err()
-            {
+            } else if !s.flex_ip.is_empty() && s.flex_ip.parse::<std::net::IpAddr>().is_err() {
+                Some("Check the FlexRadio IP address. Example: 192.168.1.50.")
+            } else if !s.icom_ip.is_empty() && s.icom_ip.parse::<std::net::IpAddr>().is_err() {
+                Some("Check the Icom IP address. Example: 127.0.0.1.")
+            } else if !s.icom_port.is_empty() && !valid_port(&s.icom_port) {
+                Some("Check the Icom control port. It is a whole number from 1 to 65535.")
+            } else if !s.icom_civ.is_empty() && !valid_civ(&s.icom_civ) {
+                Some("Check the Icom CI-V address. It is two hex digits from 01 to DF, such as 94.")
+            } else if !s.log_address.is_empty() && !valid_address(&s.log_address) {
                 Some("Check the logging program's address. Example: 192.168.1.255.")
             } else if s.psk_reporter && (s.call.is_empty() || s.grid.is_empty()) {
                 Some("PSK Reporter needs your callsign and grid.")
@@ -874,15 +968,14 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
             self.top_bar(ui);
-            // Always present, so the lists do not jump when a message appears.
-            let (color, text) = self.warning().unwrap_or((Color32::GRAY, "Receiving".into()));
-            ui.colored_label(color, text);
+            self.connection_bar(ui);
+            ui.add_space(2.0);
         });
         let waterfall = egui::TopBottomPanel::top("waterfall")
             .resizable(true)
             .default_height(self.settings.waterfall_height)
             .height_range(60.0..=(ctx.screen_rect().height() * 0.5).max(61.0))
-            .frame(egui::Frame::none().inner_margin(egui::Margin { bottom: 4.0, ..Default::default() }))
+            .frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill).inner_margin(egui::Margin { bottom: 4.0, ..Default::default() }))
             .show(ctx, |ui| self.waterfall(ui));
         self.settings.waterfall_height = waterfall.response.rect.height();
         egui::TopBottomPanel::bottom("transmit").show(ctx, |ui| {
@@ -932,6 +1025,21 @@ fn heat(v: f32) -> Color32 {
     let i = (v as usize).min(STOPS.len() - 2);
     let mix = |c: usize| (STOPS[i][c] + (STOPS[i + 1][c] - STOPS[i][c]) * (v - i as f32)) as u8;
     Color32::from_rgb(mix(0), mix(1), mix(2))
+}
+
+/// The name of a sound device, typed or chosen from a menu.
+fn device(ui: &mut egui::Ui, name: &mut String, direction: sound::Direction, hint: &str) {
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(name).hint_text(hint).desired_width(200.0));
+        ui.menu_button("Choose", |ui| {
+            for d in sound::devices(direction) {
+                if ui.button(&d).clicked() {
+                    *name = d;
+                    ui.close_menu();
+                }
+            }
+        });
+    });
 }
 
 #[cfg(test)]
