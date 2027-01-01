@@ -18,6 +18,8 @@ pub struct Settings {
     pub log_address: String,
     /// Power to set when we run the radio ourselves, 0 to 100.
     pub power: u32,
+    /// Stations to work in one transmission, at most.
+    pub signals: usize,
     pub mode: Mode,
     pub waterfall_height: f32,
     /// How the Flex recognizes us when no other program is open.
@@ -34,6 +36,7 @@ impl Default for Settings {
             psk_reporter: false,
             log_address: String::new(),
             power: 10,
+            signals: 3,
             mode: Mode::Ft8,
             waterfall_height: 120.0,
             flex_client_id: String::new(),
@@ -75,9 +78,9 @@ impl Settings {
     fn text(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!(
-            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
+            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
             clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna),
-            self.psk_reporter, clean(&self.log_address), self.power, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
+            self.psk_reporter, clean(&self.log_address), self.power, self.signals, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
         )
     }
 
@@ -93,6 +96,7 @@ impl Settings {
                 "psk_reporter" => s.psk_reporter = value == "true",
                 "log_address" => s.log_address = value.into(),
                 "power" => s.power = value.parse().unwrap_or(10).min(100),
+                "signals" => s.signals = value.parse().unwrap_or(1).clamp(1, qso::MAX_SIGNALS),
                 "mode" if value == "FT4" => s.mode = Mode::Ft4,
                 "waterfall_height" => s.waterfall_height = value.parse().unwrap_or(120f32).clamp(60.0, 400.0),
                 "flex_client_id" => s.flex_client_id = value.into(),
@@ -130,6 +134,7 @@ mod tests {
             psk_reporter: true,
             log_address: "192.168.1.255".into(),
             power: 25,
+            signals: 2,
             mode: Mode::Ft4,
             waterfall_height: 150.0,
             ..Default::default()

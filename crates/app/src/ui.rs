@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use modem::{Decode, Mode};
 use logging::Qso;
-use qso::{Filter, Heard, Parsed, Status, is_to, parse};
+use qso::{Filter, Heard, MAX_SIGNALS, Parsed, Signal, Status, is_to, parse};
 
 use crate::bands::{BANDS, band_of, usual_freq};
 use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
@@ -33,8 +33,8 @@ struct Line {
 /// What was clicked in a list.
 enum Click {
     Listen(u32),
-    /// Reply to the message with this position in `lines`.
-    Answer(usize),
+    /// Work the station that sent the message with this position in `lines`.
+    Work(usize),
 }
 
 pub struct App {
@@ -59,7 +59,7 @@ pub struct App {
     /// Call CQ in the first (even) periods.
     cq_first: bool,
     qso: Status,
-    sending: Option<String>,
+    sending: Vec<Signal>,
     power: Option<u32>,
     watts: f32,
     swr: f32,
@@ -98,7 +98,7 @@ impl App {
             tx_hz: 1500,
             cq_first: true,
             qso: Status::default(),
-            sending: None,
+            sending: Vec::new(),
             power: None,
             watts: 0.0,
             swr: 1.0,
@@ -156,9 +156,9 @@ impl App {
                     self.power = None;
                 }
                 Event::Qso(status) => self.qso = status,
-                Event::Sending(text) => {
+                Event::Sending(signals) => {
                     (self.watts, self.swr) = (0.0, 1.0);
-                    if let Some(message) = &text {
+                    for signal in &signals {
                         let period = u64::from(self.settings.mode.period_ms());
                         let start_ms = now_ms() / period * period;
                         let s = start_ms / 1000 % 86_400;
@@ -166,15 +166,15 @@ impl App {
                             utc: (s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60) as u32,
                             snr_db: 0,
                             dt_s: 0.0,
-                            freq_hz: self.tx_hz,
-                            message: message.clone(),
+                            freq_hz: signal.freq_hz,
+                            message: signal.text.clone(),
                             low_confidence: false,
                             ap: None,
                         };
                         let band = band_of(self.dial_hz).unwrap_or("");
                         self.lines.push_back(Line { mine: true, start_ms, band, decode, parsed: Parsed::default() });
                     }
-                    self.sending = text;
+                    self.sending = signals;
                 }
                 Event::Power(p) => self.power = Some(p),
                 Event::Meters { watts, swr } => (self.watts, self.swr) = (watts, swr),
@@ -368,6 +368,12 @@ impl App {
         painter.rect_filled(Rect::from_x_y_ranges(x_of(tx)..=x_of(tx + width), rect.top()..=rect.top() + 4.0), 0.0, RED);
         painter.vline(x_of(tx), picture.y_range(), Stroke::new(1.0_f32, RED.gamma_multiply(0.6)));
 
+        for c in &self.qso.contacts {
+            let x = x_of(c.tx_hz as f32)..=x_of(c.tx_hz as f32 + width);
+            painter.rect_filled(Rect::from_x_y_ranges(x, rect.top()..=rect.top() + 4.0), 0.0, AMBER);
+            painter.vline(x_of(c.tx_hz as f32), picture.y_range(), Stroke::new(1.0_f32, AMBER.gamma_multiply(0.6)));
+        }
+
         let hz_at = |p: Pos2| ((p.x - rect.left()) / rect.width() * MAX_HZ).max(0.0) as u32;
         if let Some(p) = response.interact_pointer_pos().filter(|_| response.clicked()) {
             self.set_rx(hz_at(p));
@@ -401,7 +407,40 @@ impl App {
         self.clicked(click);
     }
 
+    /// The stations being worked, each with its next message, and those waiting.
+    fn contacts(&self, ui: &mut egui::Ui) {
+        if self.qso.contacts.is_empty() && self.qso.waiting.is_empty() {
+            return;
+        }
+        ui.strong(if self.qso.enabled { "Working now" } else { "Paused" });
+        for c in &self.qso.contacts {
+            ui.horizontal(|ui| {
+                if ui.small_button("Drop").on_hover_text("Stop working this station").clicked() {
+                    self.send(Command::Drop(c.call.clone()));
+                }
+                if ui.add_enabled(!c.logged, egui::Button::new(if c.logged { "Logged" } else { "Log" }).small()).clicked() {
+                    self.send(Command::LogNow(c.call.clone()));
+                }
+                let again = if c.tries > 0 { format!("  (sent {}x)", c.tries) } else { String::new() };
+                let text = format!("{:>4} Hz  {}{again}", c.tx_hz, c.next);
+                ui.add(egui::Label::new(RichText::new(text).monospace().color(AMBER)).truncate());
+            });
+        }
+        if !self.qso.waiting.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Waiting:");
+                for call in &self.qso.waiting {
+                    if ui.small_button(call).on_hover_text("Click to drop this station").clicked() {
+                        self.send(Command::Drop(call.clone()));
+                    }
+                }
+            });
+        }
+        ui.separator();
+    }
+
     fn my_activity(&mut self, ui: &mut egui::Ui) {
+        self.contacts(ui);
         ui.horizontal(|ui| {
             ui.strong("Calling me, and at");
             let mut hz = self.rx_hz;
@@ -409,9 +448,6 @@ impl App {
                 self.set_rx(hz);
             }
         });
-        if !self.qso.waiting.is_empty() {
-            ui.colored_label(AMBER, format!("Waiting to be worked: {}", self.qso.waiting.join(", ")));
-        }
         let shown: Vec<usize> = (0..self.lines.len())
             .filter(|i| {
                 let l = &self.lines[*i];
@@ -426,21 +462,23 @@ impl App {
         match click {
             None => {}
             Some(Click::Listen(hz)) => self.set_rx(hz),
-            Some(Click::Answer(i)) => {
+            Some(Click::Work(i)) => {
                 let l = &self.lines[i];
-                let d = &l.decode;
-                let heard = Heard {
-                    message: d.message.clone(),
-                    snr_db: d.snr_db,
-                    freq_hz: d.freq_hz,
-                    doubtful: d.low_confidence,
-                };
-                let (start_ms, hz, same_band) = (l.start_ms, d.freq_hz, l.band == band_of(self.dial_hz).unwrap_or(""));
-                if !same_band {
+                let call = l.parsed.from.clone();
+                if call.is_empty() {
+                    return self.notify("That message does not show who sent it".into());
+                }
+                if l.band != band_of(self.dial_hz).unwrap_or("") {
                     return self.notify("That was heard on another band".into());
                 }
-                self.set_rx(hz);
-                self.send(Command::Answer { start_ms, heard });
+                if self.qso.waiting.contains(&call) {
+                    return self.notify(format!("{call} is already waiting to be worked"));
+                }
+                // The latest thing they sent, which may not be this line.
+                let last = self.lines.iter().rev().find(|l| !l.mine && l.parsed.from == call).unwrap_or(l);
+                let (start_ms, heard) = (last.start_ms, heard(&last.decode));
+                let known = self.qso.contacts.iter().any(|c| c.call == call);
+                self.send(if known { Command::Answer { start_ms, heard } } else { Command::Work(vec![(start_ms, heard)]) });
             }
         }
     }
@@ -457,27 +495,32 @@ impl App {
                 if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX").clicked() {
                     self.send(Command::CallCq { first: self.cq_first });
                 }
-                let can_resume = !self.qso.enabled && !self.qso.next.is_empty();
-                if ui.add_enabled(can_resume, egui::Button::new("Resume")).on_hover_text("Go on with this contact").clicked() {
+                let left = !self.qso.contacts.is_empty() || !self.qso.waiting.is_empty() || self.qso.cq_mode;
+                let can_resume = !self.qso.enabled && left;
+                if ui.add_enabled(can_resume, egui::Button::new("Resume")).on_hover_text("Go on with these contacts").clicked() {
                     self.send(Command::Resume);
                 }
             });
-            if ui.add_enabled(!self.qso.call.is_empty(), egui::Button::new("Log now")).clicked() {
-                self.send(Command::LogNow);
-            }
             ui.separator();
-            let (color, text) = if let Some(t) = &self.sending {
-                (RED, format!("SENDING  {t}"))
+            let join = |list: Vec<&str>| list.join("  |  ");
+            let mut next = join(self.qso.contacts.iter().map(|c| c.next.as_str()).collect());
+            if next.is_empty() {
+                next = self.qso.cq.clone();
+            }
+            let (color, text) = if !self.sending.is_empty() {
+                (RED, format!("SENDING  {}", join(self.sending.iter().map(|s| s.text.as_str()).collect())))
+            } else if self.qso.enabled && next.is_empty() {
+                (AMBER, "Listening until the waiting stations are free".into())
             } else if self.qso.enabled {
-                (AMBER, format!("Next: {}  ({} period)", self.qso.next, if self.qso.first { "even" } else { "odd" }))
+                (AMBER, format!("Next ({}): {next}", if self.qso.first { "even" } else { "odd" }))
             } else if !ready {
                 (Color32::GRAY, "To transmit, enter your callsign and grid in Settings".into())
-            } else if !self.qso.next.is_empty() {
-                (Color32::GRAY, format!("Transmit off. Paused at: {}", self.qso.next))
+            } else if !next.is_empty() {
+                (Color32::GRAY, format!("Transmit off. Paused at: {next}"))
             } else {
-                (Color32::GRAY, "Transmit off. Double-click a station to call it".into())
+                (Color32::GRAY, "Transmit off. Double-click stations to work them".into())
             };
-            ui.label(RichText::new(text).monospace().size(15.0).color(color));
+            ui.add(egui::Label::new(RichText::new(text).monospace().size(15.0).color(color)).truncate());
         });
         ui.horizontal(|ui| {
             ui.label("Transmit at");
@@ -494,6 +537,14 @@ impl App {
             ui.selectable_value(&mut self.cq_first, false, "odd");
             ui.label("periods");
             ui.separator();
+            ui.label("Stations at once");
+            let mut n = self.settings.signals;
+            let help = "They share the power. Compared with one signal, each of two gets a quarter, and each of three a ninth.";
+            if ui.add(egui::DragValue::new(&mut n).range(1..=MAX_SIGNALS).speed(0.03)).on_hover_text(help).changed() {
+                self.settings.signals = n;
+                self.configure();
+            }
+            ui.separator();
             ui.label("Power");
             if let Some(mut p) = self.power {
                 let r = ui.add(egui::Slider::new(&mut p, 0..=100));
@@ -507,7 +558,7 @@ impl App {
                 ui.weak("unknown");
             }
             ui.separator();
-            if self.sending.is_some() {
+            if !self.sending.is_empty() {
                 ui.label(RichText::new(format!("{:5.1} W", self.watts)).monospace());
                 let color = if self.swr > 2.0 { RED } else { GREEN };
                 ui.label(RichText::new(format!("SWR {:.1}", self.swr)).monospace().color(color));
@@ -559,6 +610,9 @@ impl App {
     /// Show decodes, newest at the bottom.
     fn list(&self, ui: &mut egui::Ui, id: &str, shown: &[usize]) -> Option<Click> {
         let mut clicked = None;
+        // Stations being worked, or waiting, stand out.
+        let working: Vec<&str> =
+            self.qso.contacts.iter().map(|c| c.call.as_str()).chain(self.qso.waiting.iter().map(String::as_str)).collect();
         ui.label(RichText::new("UTC      dB   DT   Hz  Message").monospace().weak());
         let height = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).stick_to_bottom(true).show_rows(ui, height, shown.len(), |ui, range| {
@@ -580,7 +634,11 @@ impl App {
                 } else {
                     format!("{:06} {:>4} {:>4.1} {:>4}  {}{doubt}", d.utc, d.snr_db, d.dt_s, d.freq_hz, d.message)
                 };
-                let label = egui::Label::new(RichText::new(text).monospace().color(color)).selectable(false).truncate().sense(Sense::click());
+                let mut text = RichText::new(text).monospace().color(color);
+                if !l.mine && working.contains(&l.parsed.from.as_str()) {
+                    text = text.background_color(Color32::from_rgb(0, 70, 110));
+                }
+                let label = egui::Label::new(text).selectable(false).truncate().sense(Sense::click());
                 let r = ui.add(label);
                 // A line above the first message of each period.
                 if i > 0 && self.lines[shown[i - 1]].start_ms != l.start_ms {
@@ -589,9 +647,9 @@ impl App {
                 if l.mine {
                     continue;
                 }
-                let r = r.on_hover_text(format!("{}. Click to receive at {} Hz. Double-click to CALL this station.", l.band, d.freq_hz));
+                let r = r.on_hover_text(format!("{}. Click to receive at {} Hz. Double-click to WORK this station, along with any others.", l.band, d.freq_hz));
                 if r.double_clicked() {
-                    clicked = Some(Click::Answer(shown[i]));
+                    clicked = Some(Click::Work(shown[i]));
                 } else if r.clicked() {
                     clicked = Some(Click::Listen(d.freq_hz));
                 }
@@ -659,6 +717,7 @@ impl App {
             s.flex_client_id = self.settings.flex_client_id.clone();
             s.waterfall_height = self.settings.waterfall_height;
             s.power = self.settings.power;
+            s.signals = self.settings.signals;
             self.settings = s;
             self.save();
             self.configure();
@@ -728,6 +787,10 @@ impl eframe::App for App {
         self.background = None; // waits until the radio is no longer transmitting
         let _ = std::fs::remove_dir_all(receiver::work_folder(&self.log_file));
     }
+}
+
+fn heard(d: &Decode) -> Heard {
+    Heard { message: d.message.clone(), snr_db: d.snr_db, freq_hz: d.freq_hz, doubtful: d.low_confidence }
 }
 
 /// Waterfall color for a strength from 0 (noise) to 1 (strong).

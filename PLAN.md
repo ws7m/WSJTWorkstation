@@ -1,6 +1,6 @@
 # WSJTWorkstation: Analysis and Plan
 
-Status, 2026-12-31: stage 1 is complete ([results](#stage-1-results)); a first version of stage 2 runs; stages 3 and 4 have made contacts on the air.
+Status, 2026-12-31: stage 1 is complete ([results](#stage-1-results)); a first version of stage 2 runs; stages 3 and 4 have made contacts on the air, and stage 5 works on the real radio.
 
 Based on reading the WSJT-X 3.0.2 source (commit `967c85a61`) and its bundled user guide, the FlexRadio API wiki, the mfsk-core project pages, and FCC Part 97. Paths such as `lib/ft8/foxgen.f90` refer to the WSJT-X repository.
 
@@ -103,8 +103,8 @@ WSJT-X deliberately stops transmitting after a QSO, except in Fox mode (`cease_a
 One FT8 message cannot carry three full exchanges. Send separate FT8 signals side by side, as Fox mode does (`lib/ft8/foxgen.f90`: up to 5 signals, 60 Hz apart).
 
 - **Power:** three equal signals at the same peak power get about 1/9 each (-9.5 dB), roughly 11 W each from 100 W.
-- **Timing:** all selected stations must transmit in the same time slot; the app must block mixed selections.
-- **Etiquette:** WSJT-X guidance keeps its multi-signal DXpedition mode out of the normal FT8 sub-bands. Default to one signal; more is an explicit choice.
+- **Timing:** stations worked together must transmit in the same time slot. In a mixed selection, one slot's stations are worked first and the others wait.
+- **Etiquette:** WSJT-X guidance keeps its multi-signal DXpedition mode out of the normal FT8 sub-bands. The operator asked for several (2026-12-31), so the default is three; the window has a control for it.
 
 ## Main window
 
@@ -239,6 +239,17 @@ Safety rules:
 - **Retry limits:** 6 calls to a station that does not reply, or 3 while others wait. A waiting caller is dropped after 3 minutes unheard, or on being heard working someone else.
 - **Duplicates:** a station that calls again on the same band is answered but not logged twice. One that missed our RR73 is sent it again.
 - **No time limit on CQ:** the operator's decision (2026-12-31), as they are always at the computer. STOP TX, high SWR, a radio fault, a lost connection, and changing band all end CQ mode.
+
+## Stage 5 progress
+
+- **Used on the real radio:** the operator reported that it works both with CQ and with selected stations (2026-12-31).
+- **Tested on the simulated radio:** three stations answering one CQ worked together, and three selected stations, one of them in the other periods.
+- **Each contact is separate:** its own step, retries, frequency and log entry. A slow one does not delay the others, and a free place goes to the next in the queue.
+- **Frequency:** where the station called, or was heard calling CQ. It moves to the nearest gap if it would overlap another of our signals (60 Hz apart for FT8, 100 Hz for FT4).
+- **Why that suits WSJT-X callers:** WSJT-X stops calling a station that answers someone else within 50 Hz of the caller's own transmit frequency (`MainWindow::auto_sequence`).
+- **Selected stations that are busy** wait until they call CQ or finish, for as long as they are heard.
+- **Choosing stations:** double-clicking a station adds it. An earlier version needed a selection and a button, which was clumsy.
+- **Not confirmed:** that several signals together are clean, as seen on a second receiver.
 
 ## Decisions (2026-12-31)
 

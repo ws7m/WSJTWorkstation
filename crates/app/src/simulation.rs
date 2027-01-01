@@ -54,6 +54,8 @@ struct Simulation {
     mode: Mode,
     /// Stands in for the logging program.
     logger: UdpSocket,
+    /// The most signals we have sent at once.
+    most: std::cell::Cell<usize>,
 }
 
 /// Another station on the air.
@@ -126,12 +128,12 @@ fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: Pat
     let (mut decoder, mut encoder) = (helper("decoder"), helper("encoder"));
     let mut stations: Vec<Station> = their_calls
         .split(' ')
-        .zip([1200.0, 700.0])
-        .map(|(call, tone_hz)| {
+        .zip([(1200.0, true), (700.0, true), (1900.0, false)])
+        .map(|(call, (tone_hz, first))| {
             let mut engine = Engine::new(period_ms);
             engine.configure(call, "EN37", period_ms);
             if calls_cq {
-                engine.call_cq(true, now_ms()).unwrap();
+                engine.call_cq(first, now_ms()).unwrap();
             }
             Station { call: call.into(), engine, signal: None, tone_hz, considered: 0, worked: false }
         })
@@ -179,15 +181,15 @@ fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: Pat
         };
         let period = now / period_ms;
         for s in &mut stations {
-            if calls_cq && s.worked && s.engine.status().call.is_empty() {
+            if calls_cq && s.worked && s.engine.status().contacts.is_empty() {
                 s.engine.stop(); // one contact is enough
             }
             if s.engine.is_our_period(period) && s.considered != period {
                 s.considered = period;
-                let (message, events) = s.engine.next(now);
+                let (signals, events) = s.engine.next(now);
                 log(events, &mut s.worked);
-                if let Some(m) = message {
-                    let e = encoder.encode(mode, &m).unwrap();
+                if let [m] = &signals[..] {
+                    let e = encoder.encode(mode, &m.text).unwrap();
                     s.signal = Some((period * period_ms + start_delay_ms(mode), modem::synthesize(mode, &e.tones, s.tone_hz, DAX_RATE)));
                     log(s.engine.sent(now), &mut s.worked);
                 }
@@ -200,7 +202,10 @@ fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: Pat
                 let signals = stations.iter().filter_map(|s| s.signal.as_ref());
                 let their: f32 = signals
                     .map(|(t, s)| {
-                        let position = (now as i64 - *t as i64) * i64::from(DAX_RATE) / 1000 + i as i64;
+                        // Counted in samples: rounding to milliseconds would make
+                        // false copies of the signal on other frequencies.
+                        let late = (start_ms as i64 - *t as i64) * i64::from(DAX_RATE) / 1000;
+                        let position = late + (n * FRAMES_PER_PACKET as u64 + i) as i64;
                         usize::try_from(position).ok().and_then(|p| s.get(p)).copied().unwrap_or(0.0)
                     })
                     .sum();
@@ -271,7 +276,7 @@ impl Simulation {
         let controls = Controls { settings, rx_hz: 1200, tx_hz: 1700 };
         let background = receiver::start(Default::default(), controls.clone(), folder.join("log.adi"), Some(radio));
         background.send(Command::Configure(controls));
-        Simulation { shared, background: Some(background), folder, mode, logger }
+        Simulation { shared, background: Some(background), folder, mode, logger, most: Default::default() }
     }
 
     fn send(&self, c: Command) {
@@ -303,7 +308,11 @@ impl Simulation {
             let s = now_ms() as f64 / 1000.0 % 60.0;
             match &e {
                 Event::Problem(p) | Event::Disconnected { why: p } => println!("{s:6.2} [{what}] {p}"),
-                Event::Sending(Some(t)) => println!("{s:6.2} [{what}] sending {t}"),
+                Event::Sending(list) if !list.is_empty() => {
+                    self.most.set(self.most.get().max(list.len()));
+                    let list: Vec<_> = list.iter().map(|s| format!("{} at {}", s.text, s.freq_hz)).collect();
+                    println!("{s:6.2} [{what}] sending {}", list.join(" | "));
+                }
                 Event::Decodes { list, .. } if !list.is_empty() => {
                     println!("{s:6.2} [{what}] heard {:?}", list.iter().map(|d| &d.message).collect::<Vec<_>>());
                 }
@@ -321,7 +330,7 @@ impl Simulation {
     }
 
     fn wait_sending(&self, seconds: u64) {
-        self.wait(seconds, "transmission", |e| matches!(e, Event::Sending(Some(_))).then_some(()));
+        self.wait(seconds, "transmission", |e| matches!(e, Event::Sending(l) if !l.is_empty()).then_some(()));
     }
 
     fn keyed(&self) -> bool {
@@ -348,7 +357,8 @@ impl Drop for Simulation {
     }
 }
 
-fn check_contacts(s: &Simulation, calls: &[&str], back_to_cq: bool) {
+/// `calls` gives each station and the audio frequency we should work it on.
+fn check_contacts(s: &Simulation, calls: &[(&str, u64)], back_to_cq: bool) {
     let mut last = None;
     for _ in calls {
         last = Some(s.wait(140, "logged contact", |e| match e {
@@ -357,8 +367,8 @@ fn check_contacts(s: &Simulation, calls: &[&str], back_to_cq: bool) {
         }));
     }
     if back_to_cq {
-        s.wait(60, "CQ again", |e| matches!(e, Event::Sending(Some(t)) if t == "CQ K1ABC FN42").then_some(()));
-        s.wait(20, "end of CQ", |e| matches!(e, Event::Sending(None)).then_some(()));
+        s.wait(60, "CQ again", |e| matches!(e, Event::Sending(l) if l.iter().any(|s| s.text == "CQ K1ABC FN42")).then_some(()));
+        s.wait(20, "end of CQ", |e| matches!(e, Event::Sending(l) if l.is_empty()).then_some(()));
         s.send(Command::Stop);
     } else {
         s.wait_problem(40, "Contact complete");
@@ -375,9 +385,10 @@ fn check_contacts(s: &Simulation, calls: &[&str], back_to_cq: bool) {
     assert_eq!((ours.len(), theirs.len()), (calls.len(), calls.len()));
     let (logged, adif) = s.sent_to_logger();
     assert_eq!((logged.len(), adif.len()), (calls.len(), calls.len()), "messages to the logging program");
-    for call in calls {
+    for (call, hz) in calls {
         let q = ours.iter().find(|q| q.call == *call).expect("in the log");
-        assert_eq!((q.grid.as_str(), q.freq_hz), ("EN37", DIAL_HZ + 1700));
+        assert_eq!(q.grid, "EN37");
+        assert!(q.freq_hz.abs_diff(DIAL_HZ + hz) <= 3, "{call} at {}", q.freq_hz);
         let report = format!("{:+03}", q.report_sent.parse::<i32>().unwrap());
         assert!(theirs.iter().any(|t| format!("{:+03}", t.report_received.unwrap()) == report), "{report} not in their log");
         assert!(logged.iter().any(|m| m.contains(call)) && adif.iter().any(|m| m.contains(&format!("<call:{}>{call}", call.len()))), "{adif:?}");
@@ -395,15 +406,39 @@ fn check_contacts(s: &Simulation, calls: &[&str], back_to_cq: bool) {
 fn cq_is_answered() {
     let s = Simulation::start("cq", Mode::Ft8, "W9XYZ", true, false, Faults::default());
     s.send(Command::CallCq { first: true });
-    check_contacts(&s, &["W9XYZ"], true);
+    check_contacts(&s, &[("W9XYZ", 1200)], true);
 }
 
 #[test]
 #[ignore = "takes about two minutes"]
-fn two_stations_answer_cq() {
-    let s = Simulation::start("two", Mode::Ft4, "W9XYZ N0AA", true, false, Faults::default());
+fn three_stations_answer_cq() {
+    let s = Simulation::start("three", Mode::Ft8, "W9XYZ N0AA G4ABC", true, false, Faults::default());
     s.send(Command::CallCq { first: true });
-    check_contacts(&s, &["W9XYZ", "N0AA"], true);
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], true);
+    assert_eq!(s.most.get(), 3, "signals at once");
+}
+
+/// Two can be worked together. G4ABC transmits in the other periods.
+#[test]
+#[ignore = "takes about two minutes"]
+fn works_selected_stations() {
+    let s = Simulation::start("selected", Mode::Ft4, "W9XYZ N0AA G4ABC", false, true, Faults::default());
+    let mut found: Vec<(u64, Heard)> = Vec::new();
+    s.wait(40, "three CQs", |e| {
+        let Event::Decodes { start_ms, list, .. } = e else { return None };
+        for d in list.iter().filter(|d| d.message.starts_with("CQ ")) {
+            found.retain(|f| f.1.message != d.message);
+            found.push((start_ms, Heard { message: d.message.clone(), snr_db: d.snr_db, freq_hz: d.freq_hz, doubtful: false }));
+        }
+        (found.len() == 3).then_some(())
+    });
+    // One double-click after another.
+    for f in found {
+        s.send(Command::Work(vec![f]));
+        thread::sleep(Duration::from_millis(700));
+    }
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], false);
+    assert_eq!(s.most.get(), 2, "signals at once");
 }
 
 #[test]
@@ -417,7 +452,7 @@ fn answers_a_cq() {
         _ => None,
     });
     s.send(Command::Answer { start_ms, heard });
-    check_contacts(&s, &["W9XYZ"], false);
+    check_contacts(&s, &[("W9XYZ", 1700)], false);
 }
 
 #[test]
@@ -435,7 +470,7 @@ fn stops_at_once_and_when_closing() {
         thread::sleep(Duration::from_millis(1));
     }
     println!("stopped in {:?}", asked.elapsed());
-    s.wait(1, "end", |e| matches!(e, Event::Sending(None)).then_some(()));
+    s.wait(1, "end", |e| matches!(e, Event::Sending(l) if l.is_empty()).then_some(()));
     // Close the program while it is transmitting.
     s.send(Command::CallCq { first: now_ms() / 15_000 % 2 == 1 });
     s.wait_sending(35);

@@ -1,17 +1,26 @@
-//! Works one contact at a time, the way WSJT-X's automatic sequencing does.
-//! After calling CQ it goes on: callers wait in a queue, and are worked in turn
-//! until none are left, then it calls CQ again until the operator stops it.
+//! Works several contacts at once, each with its own state, so a slow one does
+//! not hold up the others. Their messages go out together as separate signals.
+//!
+//! Stations beyond the number of signals wait in a queue. After calling CQ,
+//! everyone who answers is worked, and CQ resumes when nobody is left, until
+//! the operator stops it. Without CQ, transmitting ends with the last contact.
 
 use crate::message::{Parsed, Payload, base_call, parse};
 
-/// Stop after sending the same message this many times without progress.
+/// The most signals in one transmission, as in WSJT-X's Fox mode.
+pub const MAX_SIGNALS: usize = 5;
+/// Give up after sending the same message this many times without progress.
 const MAX_TRIES: u32 = 6;
-/// The same, while other callers are waiting.
+/// The same, while others are waiting.
 const MAX_TRIES_BUSY: u32 = 3;
-/// Forget a waiting caller who has not been heard calling us for this long.
+/// Forget a waiting station that has not been heard for this long.
 const QUEUE_MS: u64 = 3 * 60_000;
-/// Stop after this long without progress or operator action, except in CQ mode.
+/// After this long, stations we can only work in the other periods get a turn.
+const FAIR_MS: u64 = 2 * 60_000;
+/// Give up after this long without progress or operator action, except in CQ mode.
 const WATCHDOG_MS: u64 = 6 * 60_000;
+/// Lowest audio frequency to transmit on.
+const LOWEST_HZ: u32 = 200;
 
 /// One decoded message.
 #[derive(Clone, Debug)]
@@ -32,6 +41,8 @@ pub struct Finished {
     pub report_received: Option<i32>,
     pub start_ms: u64,
     pub end_ms: u64,
+    /// The audio frequency we used.
+    pub tx_hz: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +52,13 @@ pub enum Event {
     Stopped(String),
     /// Something the operator should know; transmitting goes on.
     Note(String),
+}
+
+/// One of the messages to send together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signal {
+    pub text: String,
+    pub freq_hz: u32,
 }
 
 /// Our next message to the other station.
@@ -58,7 +76,12 @@ struct Contact {
     call: String,
     grid: String,
     snr_db: i32,
+    /// Where we hear them.
     freq_hz: u32,
+    /// Where to transmit; 0 for the operator's choice.
+    want_hz: u32,
+    /// Where we do transmit, once started. It does not change after that.
+    tx_hz: u32,
     step: Step,
     /// False when we are waiting to see if our RR73 was received.
     due: bool,
@@ -67,71 +90,107 @@ struct Contact {
     received: Option<i32>,
     start_ms: u64,
     logged: bool,
+    /// Selected from the list: if they answer someone else, wait for them.
+    selected: bool,
+    tries: u32,
+    active_ms: u64,
+    /// Latest period in which they answered us.
+    answered: Option<u64>,
 }
 
-/// A caller to be worked later.
+/// A station to be worked later.
 #[derive(Clone, Debug)]
 struct Waiting {
     contact: Contact,
+    /// The periods in which we must transmit to them.
     parity: u64,
+    /// They are free to answer us, as far as we know.
+    ready: bool,
     heard_ms: u64,
+    since_ms: u64,
+}
+
+/// A contact in progress, for the screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Working {
+    pub call: String,
+    pub grid: String,
+    pub tx_hz: u32,
+    /// The message that will be sent next.
+    pub next: String,
+    /// Times it has been sent.
+    pub tries: u32,
+    pub logged: bool,
 }
 
 /// What to show the operator.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub enabled: bool,
-    /// Station being worked; empty when calling CQ or idle.
-    pub call: String,
-    pub grid: String,
-    /// The message that will be sent next.
-    pub next: String,
+    pub contacts: Vec<Working>,
+    /// Stations waiting to be worked, in order.
+    pub waiting: Vec<String>,
+    /// Goes back to calling CQ when nobody is left.
+    pub cq_mode: bool,
+    /// The CQ message, in CQ mode.
+    pub cq: String,
     /// We transmit in periods 0, 2, 4... of the minute, not 1, 3, 5...
     pub first: bool,
-    pub freq_hz: u32,
-    /// Goes back to calling CQ after each contact.
-    pub cq_mode: bool,
-    /// Callers waiting to be worked, in order.
-    pub waiting: Vec<String>,
 }
 
 /// Decides what to send in each of our periods.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Engine {
     my_call: String,
     my_grid: String,
     period_ms: u64,
+    /// How many contacts to work at once.
+    signals: usize,
+    /// The operator's transmit frequency, used for CQ.
+    cq_hz: u32,
+    highest_hz: u32,
     enabled: bool,
     cq_mode: bool,
     /// The parity to call CQ in.
     cq_parity: u64,
+    contacts: Vec<Contact>,
     queue: Vec<Waiting>,
     /// Earlier contacts on this band, in case a station missed our last
     /// message, and so that none is logged twice.
     past: Vec<Contact>,
-    contact: Option<Contact>,
+    /// Stations the operator does not want to work.
+    dropped: Vec<String>,
     /// We transmit in periods whose number leaves this remainder modulo 2.
     parity: u64,
-    tries: u32,
-    active_ms: u64,
-    /// Latest period in which the station we are working answered us.
-    answered: Option<u64>,
+    /// What is being transmitted, since later decodes may change a contact
+    /// before the transmission ends: station, step and report.
+    on_air: Vec<(String, Step, i32)>,
 }
 
 impl Contact {
-    fn new(call: &str, h: &Heard, step: Step, now_ms: u64) -> Contact {
+    fn new(call: &str, h: &Heard, grid: &str, step: Step, now_ms: u64) -> Contact {
         Contact {
             call: call.into(),
-            grid: String::new(),
+            grid: grid.into(),
             snr_db: h.snr_db,
             freq_hz: h.freq_hz,
+            want_hz: h.freq_hz,
+            tx_hz: 0,
             step,
             due: true,
             sent: None,
             received: None,
             start_ms: now_ms,
             logged: false,
+            selected: false,
+            tries: 0,
+            active_ms: now_ms,
+            answered: None,
         }
+    }
+
+    fn is(&self, call: &str) -> bool {
+        base_call(&self.call) == base_call(call)
     }
 
     /// What to send in answer to this, if anything.
@@ -175,29 +234,65 @@ pub fn is_standard(call: &str) -> bool {
         && letters.iter().all(u8::is_ascii_uppercase)
 }
 
+/// Is a station that sends this about to be free?
+fn is_free(p: &Parsed) -> bool {
+    p.cq || matches!(p.payload, Payload::Rr73 | Payload::Bye)
+}
+
 impl Engine {
     pub fn new(period_ms: u64) -> Engine {
-        Engine { period_ms, ..Default::default() }
+        Engine {
+            my_call: String::new(),
+            my_grid: String::new(),
+            period_ms,
+            signals: 1,
+            cq_hz: 1500,
+            highest_hz: 2900,
+            enabled: false,
+            cq_mode: false,
+            cq_parity: 0,
+            contacts: Vec::new(),
+            queue: Vec::new(),
+            past: Vec::new(),
+            dropped: Vec::new(),
+            parity: 0,
+            on_air: Vec::new(),
+        }
     }
 
     /// Set who we are and the length of a period. Stops if anything changed.
     pub fn configure(&mut self, my_call: &str, my_grid: &str, period_ms: u64) {
         let my_grid = my_grid.get(..4).unwrap_or("");
         if (self.my_call.as_str(), self.my_grid.as_str(), self.period_ms) != (my_call, my_grid, period_ms) {
-            *self = Engine { my_call: my_call.into(), my_grid: my_grid.into(), ..Engine::new(period_ms) };
+            let (signals, cq_hz, highest_hz) = (self.signals, self.cq_hz, self.highest_hz);
+            *self = Engine { my_call: my_call.into(), my_grid: my_grid.into(), signals, cq_hz, highest_hz, ..Engine::new(period_ms) };
         }
     }
 
+    /// Set how many contacts to work at once, where to call CQ, and the highest
+    /// frequency a signal may start at. Contacts in progress are not affected.
+    pub fn set_signals(&mut self, signals: usize, cq_hz: u32, highest_hz: u32) {
+        self.signals = signals.clamp(1, MAX_SIGNALS);
+        self.cq_hz = cq_hz;
+        self.highest_hz = highest_hz.max(LOWEST_HZ);
+    }
+
     pub fn status(&self) -> Status {
+        let working = |c: &Contact| Working {
+            call: c.call.clone(),
+            grid: c.grid.clone(),
+            tx_hz: c.tx_hz,
+            next: self.message(c),
+            tries: c.tries,
+            logged: c.logged,
+        };
         Status {
             enabled: self.enabled,
-            call: self.contact.as_ref().map_or(String::new(), |c| c.call.clone()),
-            grid: self.contact.as_ref().map_or(String::new(), |c| c.grid.clone()),
-            next: self.message(),
-            first: self.parity == 0,
-            freq_hz: self.contact.as_ref().map_or(0, |c| c.freq_hz),
-            cq_mode: self.cq_mode,
+            contacts: self.contacts.iter().map(working).collect(),
             waiting: self.queue.iter().map(|w| w.contact.call.clone()).collect(),
+            cq_mode: self.cq_mode,
+            cq: if self.cq_mode { self.cq_message() } else { String::new() },
+            first: self.parity == 0,
         }
     }
 
@@ -205,252 +300,407 @@ impl Engine {
         self.enabled
     }
 
-    /// How far the contact has got, 0 to 5, as WSJT-X's decoder counts it.
-    pub fn progress(&self) -> u8 {
-        self.contact.as_ref().map_or(0, |c| c.step as u8 + 1)
+    /// The station the decoder should try hardest to hear: its callsign, its
+    /// frequency, and how far the contact has got, 0 to 5 as WSJT-X counts it.
+    pub fn focus(&self) -> Option<(&str, u32, u8)> {
+        self.contacts.iter().max_by_key(|c| c.tries).map(|c| (c.call.as_str(), c.freq_hz, c.step as u8 + 1))
     }
 
     /// Call CQ in even or odd periods and work everyone who answers, until
-    /// the operator stops it.
+    /// the operator stops it. Contacts already in progress go on.
     pub fn call_cq(&mut self, first: bool, now_ms: u64) -> Result<(), String> {
         self.check_ready()?;
-        self.contact = None;
-        self.queue.clear();
+        self.start_afresh();
+        self.dropped.clear();
         self.cq_mode = true;
         self.cq_parity = u64::from(!first);
-        self.parity = self.cq_parity;
+        if self.contacts.is_empty() {
+            self.parity = self.cq_parity;
+        }
         self.enable(now_ms);
         Ok(())
     }
 
-    /// Reply to a message the operator chose, heard in the given period.
+    /// Reply at once to a message the operator chose, heard in the given
+    /// period, along with any contacts in progress.
     pub fn answer(&mut self, period: u64, heard: &Heard, now_ms: u64) -> Result<(), String> {
         self.check_ready()?;
         let p = parse(&heard.message);
-        if p.from.is_empty() {
-            return Err("That message does not show who sent it".into());
+        self.check_station(&p)?;
+        // Choosing a station we are already working continues that contact.
+        let known = self.contacts.iter().position(|c| c.is(&p.from)).map(|i| self.contacts.remove(i));
+        self.start_afresh();
+        self.dropped.retain(|c| *c != p.from);
+        self.queue.retain(|w| !w.contact.is(&p.from));
+        let to_me = self.is_me(&p.to);
+        if let Some(mut c) = known {
+            (c.due, c.tries, c.active_ms) = (true, 0, now_ms);
+            if self.contacts.is_empty() {
+                self.parity = (period + 1) % 2;
+            }
+            self.contacts.push(c);
+            self.enable(now_ms);
+            if to_me {
+                let i = self.contacts.len() - 1;
+                self.advance(i, p.payload, heard, &p.grid, now_ms);
+            }
+            return Ok(());
         }
-        if base_call(&p.from) == base_call(&self.my_call) {
-            return Err("That is your own callsign".into());
+        let mut contact = Contact::new(&p.from, heard, &p.grid, Step::Call, now_ms);
+        if to_me {
+            contact.step = contact.reply_to(p.payload).unwrap_or(Step::Call);
+        } else {
+            contact.want_hz = 0;
         }
-        if !is_standard(&p.from) && !is_standard(&self.my_call) {
-            return Err("FT8 cannot carry two special callsigns in one contact".into());
-        }
-        // Choosing the station we are already working continues that contact.
-        if self.contact.as_ref().is_none_or(|c| c.call != p.from) {
-            self.retire();
-            self.contact = Some(Contact::new(&p.from, heard, Step::Call, now_ms));
-        }
-        self.queue.retain(|w| w.contact.call != p.from);
-        // Go back to CQ afterward only if that is what we were doing.
-        self.cq_mode &= self.enabled;
-        self.parity = (period + 1) % 2;
+        self.queue.insert(0, Waiting { contact, parity: (period + 1) % 2, ready: true, heard_ms: now_ms, since_ms: now_ms });
         self.enable(now_ms);
-        if self.is_me(&p.to) {
-            self.advance(p.payload, heard, &p.grid, now_ms);
-        } else if let Some(c) = self.contact.as_mut().filter(|_| !p.grid.is_empty()) {
-            c.grid = p.grid;
-        }
+        self.fill(now_ms, None);
         Ok(())
     }
 
-    /// Switch transmitting on again for the current contact, or CQ.
+    /// Work all these stations, each heard in the given period, on their own
+    /// frequencies. As many as possible are called together; the rest wait.
+    pub fn work(&mut self, list: &[(u64, Heard)], now_ms: u64) -> Result<(), String> {
+        self.check_ready()?;
+        let mut new = Vec::new();
+        let mut problem = None;
+        for (period, h) in list {
+            let p = parse(&h.message);
+            if let Err(why) = self.check_station(&p) {
+                problem = Some(why);
+                continue;
+            }
+            let mut contact = Contact::new(&p.from, h, &p.grid, Step::Call, now_ms);
+            contact.selected = true;
+            let to_me = self.is_me(&p.to);
+            if to_me {
+                contact.step = contact.reply_to(p.payload).unwrap_or(Step::Call);
+            }
+            // If we last heard them a while ago, wait until we hear them again.
+            let recent = now_ms.saturating_sub(period * self.period_ms) < 4 * self.period_ms;
+            let ready = recent && (to_me || is_free(&p));
+            new.push(Waiting { contact, parity: (period + 1) % 2, ready, heard_ms: now_ms, since_ms: now_ms });
+        }
+        if let (true, Some(why)) = (new.is_empty(), problem) {
+            return Err(why);
+        }
+        self.start_afresh();
+        for w in new {
+            self.dropped.retain(|c| *c != w.contact.call);
+            let known = self.contacts.iter().chain(self.queue.iter().map(|w| &w.contact)).any(|c| c.is(&w.contact.call));
+            if !known {
+                self.queue.push(w);
+            }
+        }
+        self.enable(now_ms);
+        self.fill(now_ms, None);
+        Ok(())
+    }
+
+    /// Switch transmitting on again for the current contacts, or CQ.
     pub fn resume(&mut self, now_ms: u64) -> Result<(), String> {
         self.check_ready()?;
-        if self.contact.is_none() && !self.cq_mode {
+        if self.contacts.is_empty() && self.queue.is_empty() && !self.cq_mode {
             return Err("Double-click a station, or call CQ".into());
-        }
-        if let Some(c) = &mut self.contact {
-            c.due = true;
         }
         self.enable(now_ms);
         Ok(())
     }
 
-    /// Stop transmitting, keeping the contact so it can be resumed or logged.
+    /// Stop transmitting, keeping the contacts so they can be resumed or logged.
     pub fn stop(&mut self) {
         self.enabled = false;
     }
 
-    /// Stop and forget the contact, for example after changing band.
+    /// Stop and forget everything, for example after changing band.
     pub fn clear(&mut self) {
         self.stop();
-        self.contact = None;
         self.cq_mode = false;
+        self.contacts.clear();
         self.queue.clear();
         self.past.clear();
+        self.dropped.clear();
     }
 
-    /// Log the current contact now, complete or not.
-    pub fn log_now(&mut self, now_ms: u64) -> Option<Finished> {
-        let c = self.contact.as_mut().filter(|c| !c.logged)?;
+    /// Log a contact in progress now, complete or not.
+    pub fn log_now(&mut self, call: &str, now_ms: u64) -> Option<Finished> {
+        let c = self.contacts.iter_mut().find(|c| c.call == call && !c.logged)?;
         c.logged = true;
         Some(finished(c, now_ms))
+    }
+
+    /// Stop working one station, and ignore it if it calls again.
+    pub fn drop_station(&mut self, call: &str) -> Vec<Event> {
+        self.contacts.retain(|c| c.call != call);
+        self.queue.retain(|w| w.contact.call != call);
+        self.dropped.push(call.into());
+        self.check_idle("No stations left").into_iter().collect()
     }
 
     /// Take in the messages decoded from one period.
     pub fn heard(&mut self, period: u64, list: &[Heard], now_ms: u64) -> Vec<Event> {
         let mut events = Vec::new();
-        // Messages from our own periods are not replies to us.
-        if !self.enabled || period % 2 == self.parity {
-            return events;
-        }
-        for h in list {
-            let p = parse(&h.message);
-            if p.from.is_empty() {
-                continue;
-            }
-            let to_me = self.is_me(&p.to);
-            match &self.contact {
-                Some(c) if base_call(&c.call) == base_call(&p.from) => {
-                    if to_me {
-                        self.answered = Some(period);
-                        events.extend(self.advance(p.payload, h, &p.grid, now_ms));
-                    } else if !p.to.is_empty() && c.step == Step::Call && !h.doubtful {
-                        // Calling would now interfere with their contact.
-                        let why = format!("{} answered {}", c.call, p.to);
-                        events.push(self.give_up(why, now_ms));
-                    }
-                }
-                _ if self.cq_mode && !h.doubtful && !self.is_me(&p.from) => self.queue(&p, h, now_ms),
-                _ => {}
-            }
+        // A station can send to several others at once, as we do. If it is
+        // answering us, the rest does not matter.
+        let parsed: Vec<Parsed> = list.iter().map(|h| parse(&h.message)).collect();
+        let answers_me: Vec<String> = parsed.iter().filter(|p| self.is_me(&p.to)).map(|p| p.from.clone()).collect();
+        for (h, p) in list.iter().zip(&parsed) {
             if !self.enabled {
                 return events;
             }
+            if p.from.is_empty() || self.is_me(&p.from) || self.dropped.contains(&p.from) {
+                continue;
+            }
+            // Earlier passes of the decoder may have reported the answer.
+            let known = self.contacts.iter().chain(self.queue.iter().map(|w| &w.contact));
+            let answered = answers_me.contains(&p.from) || known.into_iter().any(|c| c.is(&p.from) && c.answered == Some(period));
+            if answered && !self.is_me(&p.to) {
+                continue;
+            }
+            let Some(i) = self.contacts.iter().position(|c| c.is(&p.from)) else {
+                if !h.doubtful {
+                    self.queue_up(p, h, period, now_ms);
+                }
+                continue;
+            };
+            // Messages from our own periods are not replies to us.
+            if period % 2 == self.parity {
+                continue;
+            }
+            if self.is_me(&p.to) {
+                self.contacts[i].answered = Some(period);
+                events.extend(self.advance(i, p.payload, h, &p.grid, now_ms));
+            } else if !p.to.is_empty() && self.contacts[i].step == Step::Call && !h.doubtful {
+                // Calling would now interfere with their contact.
+                let why = format!("{} answered {}", self.contacts[i].call, p.to);
+                if self.contacts[i].selected {
+                    let contact = self.contacts.remove(i);
+                    self.queue.push(Waiting { contact, parity: self.parity, ready: false, heard_ms: now_ms, since_ms: now_ms });
+                    events.push(Event::Note(format!("{why}; waiting for them to finish")));
+                } else {
+                    events.push(self.give_up(i, why));
+                }
+            }
         }
-        if self.contact.is_none() && self.start_next(now_ms) {
-            self.answered = Some(period);
+        if self.enabled {
+            events.extend(self.fill(now_ms, Some(period)));
         }
         events
     }
 
-    /// Someone other than the station we are working was heard, in CQ mode.
-    fn queue(&mut self, p: &Parsed, h: &Heard, now_ms: u64) {
-        let same = |c: &Contact| base_call(&c.call) == base_call(&p.from);
+    /// A station that we are not working now was heard.
+    fn queue_up(&mut self, p: &Parsed, h: &Heard, period: u64, now_ms: u64) {
+        let waiting = self.queue.iter().position(|w| w.contact.is(&p.from));
+        let parity = (period + 1) % 2;
         if !self.is_me(&p.to) {
-            self.queue.retain(|w| !same(&w.contact)); // they have moved on
+            let Some(i) = waiting else { return };
+            if self.queue[i].contact.step == Step::Call {
+                let w = &mut self.queue[i];
+                (w.ready, w.heard_ms, w.parity) = (is_free(p), now_ms, parity);
+                w.contact.hear(h, &p.grid);
+                if w.contact.want_hz != 0 {
+                    w.contact.want_hz = h.freq_hz;
+                }
+            } else {
+                self.queue.remove(i); // they called us, but have moved on
+            }
             return;
         }
         if !is_standard(&p.from) && !is_standard(&self.my_call) {
             return;
         }
-        let waiting = self.queue.iter().position(|w| same(&w.contact));
         let mut contact = if let Some(i) = waiting {
             self.queue[i].contact.clone()
         } else {
-            let past = self.past.iter().find(|c| same(c));
+            let past = self.past.iter().find(|c| c.is(&p.from));
+            // Without CQ, only stations we have called are of interest.
+            if past.is_none() && !self.cq_mode {
+                return;
+            }
             match (p.payload, past) {
                 (Payload::Call | Payload::Report(_), _) => {
-                    let mut c = Contact::new(&p.from, h, Step::Report, now_ms);
+                    let mut c = Contact::new(&p.from, h, "", Step::Report, now_ms);
                     c.logged = past.is_some_and(|p| p.logged);
                     c
                 }
                 // They missed our last message, or we gave up too soon.
-                (Payload::RogerReport(_) | Payload::Rrr | Payload::Rr73, Some(c)) => c.clone(),
+                (Payload::RogerReport(_) | Payload::Rrr | Payload::Rr73, Some(c)) if c.sent.is_some() => c.clone(),
                 _ => return,
             }
         };
         let Some(step) = contact.reply_to(p.payload) else { return };
         contact.step = step;
+        contact.tries = 0;
+        contact.want_hz = h.freq_hz;
+        contact.answered = Some(period);
         contact.hear(h, &p.grid);
-        // They transmit in the periods we are not using now.
-        let new = Waiting { contact, parity: self.parity, heard_ms: now_ms };
         match waiting {
-            Some(i) => self.queue[i] = new,
-            None => self.queue.push(new),
+            Some(i) => {
+                let w = &mut self.queue[i];
+                (w.contact, w.parity, w.ready, w.heard_ms) = (contact, parity, true, now_ms);
+            }
+            None => self.queue.push(Waiting { contact, parity, ready: true, heard_ms: now_ms, since_ms: now_ms }),
         }
     }
 
-    /// Begin with the next waiting caller. If there is none, return to CQ.
-    fn start_next(&mut self, now_ms: u64) -> bool {
-        self.tries = 0;
-        self.active_ms = now_ms;
-        self.queue.retain(|w| now_ms.saturating_sub(w.heard_ms) <= QUEUE_MS);
-        if self.queue.is_empty() {
+    /// Start waiting stations while there is room. `period` is the one just
+    /// decoded, if that is why we are here.
+    fn fill(&mut self, now_ms: u64, period: Option<u64>) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.queue.retain(|w| {
+            let keep = now_ms.saturating_sub(w.heard_ms) <= QUEUE_MS;
+            if !keep {
+                events.push(Event::Note(format!("{} was not heard again", w.contact.call)));
+            }
+            keep
+        });
+        while self.contacts.len() < self.signals {
+            let other = |w: &Waiting| w.parity != self.parity;
+            let next = if self.contacts.is_empty() {
+                self.queue.iter().position(|w| w.ready)
+            } else if self.queue.iter().any(|w| w.ready && other(w) && now_ms.saturating_sub(w.since_ms) > FAIR_MS) {
+                None // let these finish, then change periods
+            } else {
+                self.queue.iter().position(|w| w.ready && !other(w))
+            };
+            let Some(i) = next else { break };
+            let Waiting { contact: mut c, parity, .. } = self.queue.remove(i);
+            if self.contacts.is_empty() {
+                self.parity = parity;
+            }
+            if c.sent.is_none() {
+                c.start_ms = now_ms;
+            }
+            c.tx_hz = self.free_near(if c.tx_hz != 0 { c.tx_hz } else { c.want_hz });
+            (c.active_ms, c.answered) = (now_ms, period);
+            self.contacts.push(c);
+        }
+        if self.contacts.is_empty() && self.cq_mode {
             self.parity = self.cq_parity;
-            return false;
         }
-        let mut w = self.queue.remove(0);
-        if w.contact.sent.is_none() {
-            w.contact.start_ms = now_ms;
-        }
-        self.parity = w.parity;
-        self.contact = Some(w.contact);
-        true
+        events
     }
 
-    /// Put the current contact away, in case that station calls again.
-    fn retire(&mut self) {
-        if let Some(c) = self.contact.take().filter(|c| c.sent.is_some() || c.logged) {
-            self.past.retain(|p| p.call != c.call);
-            self.past.push(c);
+    /// The frequency nearest to the one wanted that does not overlap a signal
+    /// we are already sending.
+    fn free_near(&self, wanted: u32) -> u32 {
+        // An FT8 signal is 50 Hz wide, and FT4 83 Hz.
+        let apart = if self.period_ms < 10_000 { 100 } else { 60 };
+        let wanted = if wanted == 0 { self.cq_hz } else { wanted }.clamp(LOWEST_HZ, self.highest_hz);
+        let free = |f: &u32| (LOWEST_HZ..=self.highest_hz).contains(f) && self.contacts.iter().all(|c| c.tx_hz.abs_diff(*f) >= apart);
+        (0..self.highest_hz).flat_map(|d| [wanted + d, wanted.saturating_sub(d)]).find(free).unwrap_or(wanted)
+    }
+
+    /// Put a contact away, in case that station calls again.
+    fn retire(&mut self, i: usize) {
+        let c = self.contacts.remove(i);
+        self.past.retain(|p| p.call != c.call);
+        self.past.push(c);
+    }
+
+    /// Unless transmitting is already on, forget what was left from before.
+    fn start_afresh(&mut self) {
+        if !self.enabled {
+            while !self.contacts.is_empty() {
+                self.retire(0);
+            }
+            self.queue.clear();
+            self.cq_mode = false;
         }
     }
 
-    /// The current contact is not working out.
-    fn give_up(&mut self, why: String, now_ms: u64) -> Event {
-        if self.cq_mode {
-            self.retire();
-            self.answered = None;
-            self.start_next(now_ms);
-            Event::Note(why)
-        } else {
+    /// Contact `i` is not working out.
+    fn give_up(&mut self, i: usize, why: String) -> Event {
+        if !self.cq_mode && self.contacts.len() == 1 && self.queue.is_empty() {
+            // Keep it, so the operator can resume or log it.
             self.stop();
-            Event::Stopped(why)
+            return Event::Stopped(why);
         }
+        self.retire(i);
+        Event::Note(why)
     }
 
     /// Whether we already know what to send after this period, so there is no
     /// need to wait for the decoder's last pass.
     pub fn answered(&self, period: u64) -> bool {
-        self.answered == Some(period)
+        let all = !self.contacts.is_empty() && self.contacts.iter().all(|c| c.answered == Some(period));
+        // With room for more, another caller may still be found.
+        all && (self.contacts.len() >= self.signals || (!self.cq_mode && self.queue.is_empty()))
     }
 
     pub fn is_our_period(&self, period: u64) -> bool {
         self.enabled && period % 2 == self.parity
     }
 
-    /// The message to send now, or None. Call once at the start of each of our
-    /// periods, then call [`Engine::sent`] after it has been transmitted.
-    pub fn next(&mut self, now_ms: u64) -> (Option<String>, Vec<Event>) {
-        if !self.enabled {
-            return (None, Vec::new());
-        }
+    /// The messages to send together now, or none. Call once at the start of
+    /// each of our periods, then [`Engine::sent`] after they have been sent.
+    pub fn next(&mut self, now_ms: u64) -> (Vec<Signal>, Vec<Event>) {
         let mut events = Vec::new();
-        if self.contact.as_ref().is_some_and(|c| !c.due) {
-            // Nobody asked for our RR73 again, so the contact is complete.
-            events.extend(self.finish(now_ms));
+        self.on_air.clear();
+        let limit = if self.queue.iter().any(|w| w.ready) { MAX_TRIES_BUSY } else { MAX_TRIES };
+        for i in (0..self.contacts.len()).rev() {
+            if !self.enabled {
+                break;
+            }
+            let c = &self.contacts[i];
+            if !c.due {
+                // Nobody asked for our RR73 again, so the contact is complete.
+                events.extend(self.finish(i));
+            } else if c.tries >= limit {
+                let why = format!("No reply from {}", c.call);
+                events.push(self.give_up(i, why));
+            } else if !self.cq_mode && now_ms.saturating_sub(c.active_ms) > WATCHDOG_MS {
+                let why = format!("No progress with {} in {} minutes", c.call, WATCHDOG_MS / 60_000);
+                events.push(self.give_up(i, why));
+            }
         }
-        let limit = if self.queue.is_empty() { MAX_TRIES } else { MAX_TRIES_BUSY };
-        if let Some(c) = self.contact.as_ref().filter(|_| self.tries >= limit) {
-            let why = format!("No reply from {}", c.call);
-            events.push(self.give_up(why, now_ms));
-        } else if self.enabled && !self.cq_mode && now_ms.saturating_sub(self.active_ms) > WATCHDOG_MS {
-            self.stop();
-            events.push(Event::Stopped(format!("Stopped after {} minutes without a reply", WATCHDOG_MS / 60_000)));
+        if self.enabled {
+            events.extend(self.fill(now_ms, None));
+            events.extend(self.check_idle("No stations left"));
         }
-        if self.enabled && self.contact.is_none() {
-            self.start_next(now_ms);
+        // The next stations may need us in the other periods.
+        if !self.is_our_period(now_ms / self.period_ms) {
+            return (Vec::new(), events);
         }
-        // The next station may need us in the other periods.
-        let ours = self.is_our_period(now_ms / self.period_ms);
-        (ours.then(|| self.message()), events)
+        let mut signals: Vec<Signal> =
+            self.contacts.iter().map(|c| Signal { text: self.message(c), freq_hz: c.tx_hz }).collect();
+        if signals.is_empty() && self.cq_mode {
+            signals.push(Signal { text: self.cq_message(), freq_hz: self.cq_hz });
+        }
+        self.on_air = self.contacts.iter().map(|c| (c.call.clone(), c.step, report_value(c))).collect();
+        if !signals.is_empty() {
+            // We cannot hear these while transmitting, so do not forget them.
+            for w in self.queue.iter_mut().filter(|w| w.ready && w.parity != self.parity) {
+                w.heard_ms = now_ms;
+            }
+        }
+        (signals, events)
     }
 
-    /// The message from [`Engine::next`] was transmitted.
+    /// The messages from [`Engine::next`] were transmitted.
     pub fn sent(&mut self, now_ms: u64) -> Vec<Event> {
-        self.tries += 1;
-        let Some(c) = &mut self.contact else { return Vec::new() };
         let mut events = Vec::new();
-        match c.step {
-            Step::Report | Step::RogerReport => c.sent = Some(report_value(c)),
-            Step::Rr73 => {
-                c.due = false;
-                events.extend(log(c, now_ms));
+        for (call, step, report) in std::mem::take(&mut self.on_air) {
+            let Some(i) = self.contacts.iter().position(|c| c.call == call) else { continue };
+            let c = &mut self.contacts[i];
+            if matches!(step, Step::Report | Step::RogerReport) {
+                c.sent = Some(report);
             }
-            Step::Bye => events.extend(self.finish(now_ms)),
-            Step::Call => {}
+            if c.step != step {
+                continue; // a late decode has already moved this contact on
+            }
+            c.tries += 1;
+            match step {
+                Step::Rr73 => {
+                    c.due = false;
+                    events.extend(log(c, now_ms));
+                }
+                Step::Bye => events.extend(self.finish(i)),
+                _ => {}
+            }
+        }
+        if self.enabled {
+            events.extend(self.fill(now_ms, None)); // or return to the CQ periods
         }
         events
     }
@@ -462,41 +712,62 @@ impl Engine {
         Ok(())
     }
 
-    fn enable(&mut self, now_ms: u64) {
-        self.enabled = true;
-        self.tries = 0;
-        self.active_ms = now_ms;
-        self.answered = None;
+    /// Can we work the station that sent this?
+    fn check_station(&self, p: &Parsed) -> Result<(), String> {
+        if p.from.is_empty() {
+            return Err("That message does not show who sent it".into());
+        }
+        if self.is_me(&p.from) {
+            return Err("That is your own callsign".into());
+        }
+        if !is_standard(&p.from) && !is_standard(&self.my_call) {
+            return Err("FT8 cannot carry two special callsigns in one contact".into());
+        }
+        Ok(())
     }
 
-    /// The contact is complete. In CQ mode the next one begins, or CQ.
-    fn finish(&mut self, now_ms: u64) -> Option<Event> {
-        self.retire();
-        if self.cq_mode {
-            // Another caller may still be found in this period, so do not
-            // hurry to send CQ.
-            self.answered = None;
-            self.start_next(now_ms);
-            return None;
+    fn enable(&mut self, now_ms: u64) {
+        if !self.enabled {
+            self.enabled = true;
+            self.on_air.clear();
+            for c in &mut self.contacts {
+                (c.due, c.tries, c.active_ms, c.answered) = (true, 0, now_ms, None);
+            }
+            for w in &mut self.queue {
+                w.since_ms = now_ms;
+            }
         }
-        self.stop();
-        Some(Event::Stopped("Contact complete".into()))
+    }
+
+    /// Contact `i` is complete.
+    fn finish(&mut self, i: usize) -> Option<Event> {
+        self.retire(i);
+        self.check_idle("Contact complete")
+    }
+
+    /// Without CQ, switch off when there is nobody left to work.
+    fn check_idle(&mut self, why: &str) -> Option<Event> {
+        let idle = self.enabled && !self.cq_mode && self.contacts.is_empty() && self.queue.is_empty();
+        idle.then(|| {
+            self.stop();
+            Event::Stopped(why.into())
+        })
     }
 
     fn is_me(&self, call: &str) -> bool {
         !call.is_empty() && base_call(call) == base_call(&self.my_call)
     }
 
-    /// Choose our next message from what the station just sent us.
-    fn advance(&mut self, payload: Payload, h: &Heard, grid: &str, now_ms: u64) -> Vec<Event> {
-        let Some(c) = &mut self.contact else { return Vec::new() };
+    /// Choose our next message from what the station of contact `i` just sent us.
+    fn advance(&mut self, i: usize, payload: Payload, h: &Heard, grid: &str, now_ms: u64) -> Vec<Event> {
+        let c = &mut self.contacts[i];
         if !grid.is_empty() {
             c.grid = grid.into();
         }
         let mut events = Vec::new();
         if payload == Payload::Bye && c.sent.is_some() {
             events.extend(log(c, now_ms));
-            events.extend(self.finish(now_ms));
+            events.extend(self.finish(i));
             return events;
         }
         let Some(step) = c.reply_to(payload) else { return events };
@@ -505,26 +776,21 @@ impl Engine {
         }
         c.hear(h, grid);
         if c.step != step {
-            c.step = step;
-            self.tries = 0;
-            self.active_ms = now_ms;
+            (c.step, c.tries, c.active_ms) = (step, 0, now_ms);
         }
         events
     }
 
-    fn message(&self) -> String {
+    fn cq_message(&self) -> String {
         let me = &self.my_call;
-        let me_standard = is_standard(me);
-        let Some(c) = &self.contact else {
-            return match (self.cq_mode, me_standard) {
-                (false, _) => String::new(),
-                (true, true) => format!("CQ {me} {}", self.my_grid),
-                (true, false) => format!("CQ {me}"),
-            };
-        };
+        if is_standard(me) { format!("CQ {me} {}", self.my_grid) } else { format!("CQ {me}") }
+    }
+
+    fn message(&self, c: &Contact) -> String {
+        let me = &self.my_call;
         let him = if is_standard(&c.call) { c.call.clone() } else { format!("<{}>", c.call) };
         let n = report_value(c);
-        if me_standard {
+        if is_standard(me) {
             match c.step {
                 Step::Call => format!("{him} {me} {}", self.my_grid),
                 Step::Report => format!("{him} {me} {n:+03}"),
@@ -557,6 +823,7 @@ fn finished(c: &Contact, now_ms: u64) -> Finished {
         report_received: c.received,
         start_ms: c.start_ms,
         end_ms: now_ms,
+        tx_hz: c.tx_hz,
     }
 }
 
@@ -579,6 +846,19 @@ mod tests {
         let mut e = Engine::new(P);
         e.configure(call, grid, P);
         e
+    }
+
+    /// The only message to send, if any.
+    fn one(e: &mut Engine, now: u64) -> (Option<String>, Vec<Event>) {
+        let (mut signals, events) = e.next(now);
+        assert!(signals.len() <= 1, "{signals:?}");
+        (signals.pop().map(|s| s.text), events)
+    }
+
+    /// What will be sent next, without sending it.
+    fn upcoming(e: &Engine) -> String {
+        let s = e.status();
+        s.contacts.first().map_or(s.cq, |c| c.next.clone())
     }
 
     fn heard(message: &str, snr_db: i32) -> Heard {
@@ -604,7 +884,7 @@ mod tests {
                 if !tx.is_our_period(n) {
                     continue;
                 }
-                let (message, events) = tx.next(now);
+                let (message, events) = one(tx, now);
                 keep(events, log_tx);
                 let Some(m) = message else { continue };
                 keep(tx.sent(now), log_tx);
@@ -630,7 +910,7 @@ mod tests {
                 "CQ K1ABC FN42", "CQ K1ABC FN42", "CQ K1ABC FN42"
             ]
         );
-        assert_eq!(a.status().next, "CQ K1ABC FN42");
+        assert_eq!(upcoming(&a), "CQ K1ABC FN42");
         assert!(a.enabled() && !b.enabled());
         let [qa, qb] = [&log_a[..], &log_b[..]].map(|l| {
             assert_eq!(l.len(), 1);
@@ -657,7 +937,7 @@ mod tests {
         for (x, y) in [("W1AW/5LA", "W9XYZ"), ("K1ABC", "VP2E/W9XYZ"), ("K1ABC/P", "W9XYZ")] {
             let (mut a, mut b) = (engine(x, "FN42"), engine(y, "EN37"));
             a.call_cq(true, 0).unwrap();
-            let cq = a.status().next;
+            let cq = upcoming(&a);
             b.answer(0, &heard(&cq, -5), 0).unwrap();
             let (sent, log_a, log_b) = run(&mut a, &mut b, 1, 10, &[]);
             assert_eq!((log_a.len(), log_b.len()), (1, 1), "{sent:?}");
@@ -680,7 +960,7 @@ mod tests {
         let (sent, ..) = run(&mut a, &mut b, 41, 80, &[]);
         assert_eq!(sent.len(), 40);
         a.stop();
-        assert!(a.next(200 * P).0.is_none());
+        assert!(a.next(200 * P).0.is_empty());
     }
 
     #[test]
@@ -700,21 +980,20 @@ mod tests {
         assert!(a.answer(0, &heard("K1ABC <...> 73", 0), 0).is_err());
         assert!(a.answer(0, &heard("CQ K1ABC FN42", 0), 0).is_err());
         a.call_cq(true, 0).unwrap();
-        // Doubtful, not to us, leftovers from an earlier contact, our own period.
+        // Doubtful, not to us, leftovers from an earlier contact.
         a.heard(1, &[Heard { doubtful: true, ..heard("K1ABC W9XYZ EN37", 0) }], 0);
         a.heard(1, &[heard("N0AA W9XYZ EN37", 0), heard("K1ABC W9XYZ 73", 0), heard("K1ABC W9XYZ RR73", 0)], 0);
-        a.heard(2, &[heard("K1ABC W9XYZ EN37", 0)], 0);
-        assert_eq!(a.status().call, "");
+        assert_eq!(upcoming(&a), "CQ K1ABC FN42");
         // Two callers: the first is worked, the second does not disturb it.
         a.heard(3, &[heard("K1ABC W9XYZ EN37", -3), heard("K1ABC N0AA EN10", 5)], 0);
-        assert_eq!(a.status().next, "W9XYZ K1ABC -03");
+        assert_eq!(upcoming(&a), "W9XYZ K1ABC -03");
         assert!(a.answered(3) && !a.answered(5));
         // A stray RR73 before any report must not log.
         assert!(a.heard(5, &[heard("K1ABC W9XYZ RR73", 0)], 0).is_empty());
         // Nothing goes out after stopping, whatever arrives.
         a.stop();
         a.heard(5, &[heard("K1ABC W9XYZ R-10", 0)], 0);
-        assert!(a.next(0).0.is_none() && !a.is_our_period(4));
+        assert!(a.next(0).0.is_empty() && !a.is_our_period(4));
     }
 
     /// Give `a` what it hears in each odd period, and collect what it sends.
@@ -726,11 +1005,11 @@ mod tests {
             // The decoder reports early passes first, then everything again.
             events.extend(a.heard(period, &list[..list.len() / 2], period * P));
             events.extend(a.heard(period, &list, period * P));
-            let (m, e) = a.next((period + 1) * P);
+            let (list, e) = a.next((period + 1) * P);
             events.extend(e);
-            if let Some(m) = m {
+            if !list.is_empty() {
                 events.extend(a.sent((period + 1) * P + 13_000));
-                sent.push(m);
+                sent.push(list.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" | "));
             }
         }
         (sent, events)
@@ -763,15 +1042,15 @@ mod tests {
         // Calling another station from the list, in our own periods, and back to CQ.
         a.answer(18, &heard("CQ VE3AA FN03", -9), 18 * P).unwrap();
         assert!(a.is_our_period(19) && a.status().cq_mode);
-        assert_eq!(a.next(19 * P).0.unwrap(), "VE3AA K1ABC FN42");
+        assert_eq!(one(&mut a, 19 * P).0.unwrap(), "VE3AA K1ABC FN42");
         a.sent(19 * P);
         a.heard(20, &[heard("K1ABC VE3AA -01", 0)], 20 * P);
-        assert_eq!(a.next(21 * P).0.unwrap(), "VE3AA K1ABC R+00");
+        assert_eq!(one(&mut a, 21 * P).0.unwrap(), "VE3AA K1ABC R+00");
         a.sent(21 * P);
         a.heard(22, &[heard("K1ABC VE3AA RR73", 0)], 22 * P);
-        assert_eq!(a.next(23 * P).0.unwrap(), "VE3AA K1ABC 73");
+        assert_eq!(one(&mut a, 23 * P).0.unwrap(), "VE3AA K1ABC 73");
         a.sent(23 * P);
-        assert_eq!((a.status().next.as_str(), a.is_our_period(24)), ("CQ K1ABC FN42", true));
+        assert_eq!((upcoming(&a).as_str(), a.is_our_period(24)), ("CQ K1ABC FN42", true));
     }
 
     #[test]
@@ -801,8 +1080,8 @@ mod tests {
         assert_eq!(a.status().waiting, ["W1AW"]);
         a.stop();
         a.resume(60 * P).unwrap();
-        a.contact = None;
-        assert_eq!(a.next(60 * P).0.unwrap(), "CQ K1ABC FN42");
+        a.contacts.clear();
+        assert_eq!(one(&mut a, 60 * P).0.unwrap(), "CQ K1ABC FN42");
     }
 
     #[test]
@@ -826,13 +1105,165 @@ mod tests {
         assert_eq!(logged(&events), ["W9XYZ"]);
     }
 
+    /// An engine that works three at once.
+    fn three() -> Engine {
+        let mut a = engine("K1ABC", "FN42");
+        a.set_signals(3, 1500, 2900);
+        a
+    }
+
+    #[test]
+    fn works_several_callers_together() {
+        let mut a = three();
+        a.call_cq(true, 0).unwrap();
+        let (sent, events) = play(&mut a, 1, &[
+            &["K1ABC W9XYZ EN37", "K1ABC N0AA EN10", "K1ABC G4ABC IO91", "K1ABC VE3AA FN03"],
+            // N0AA is slow; the others go on without it.
+            &["K1ABC W9XYZ R-05", "K1ABC G4ABC R+01", "K1ABC VE3AA FN03"],
+            &["K1ABC W9XYZ 73", "K1ABC N0AA R-11"], // VE3AA takes the first free place
+            &["K1ABC VE3AA R-02"],
+            &["K1ABC VE3AA 73"],
+            &[],
+        ]);
+        assert_eq!(sent, [
+            "W9XYZ K1ABC -07 | N0AA K1ABC -07 | G4ABC K1ABC -07",
+            "W9XYZ K1ABC RR73 | N0AA K1ABC -07 | G4ABC K1ABC RR73",
+            "N0AA K1ABC RR73 | VE3AA K1ABC -07",
+            "VE3AA K1ABC RR73",
+            "CQ K1ABC FN42",
+            "CQ K1ABC FN42",
+        ]);
+        assert_eq!(logged(&events), ["W9XYZ", "G4ABC", "N0AA", "VE3AA"]);
+    }
+
+    #[test]
+    fn answers_where_called_without_overlap() {
+        let mut a = three();
+        a.call_cq(true, 0).unwrap();
+        let at = |m: &str, freq_hz| Heard { freq_hz, ..heard(m, -7) };
+        a.heard(1, &[at("K1ABC W9XYZ EN37", 700), at("K1ABC N0AA EN10", 710), at("K1ABC G4ABC IO91", 2990)], P);
+        let (signals, _) = a.next(2 * P);
+        assert_eq!(signals.iter().map(|s| s.freq_hz).collect::<Vec<_>>(), [700, 760, 2900]);
+        // The frequency stays the same if they move, and is the one logged.
+        a.sent(2 * P);
+        a.heard(3, &[at("K1ABC W9XYZ R-05", 900)], 3 * P);
+        assert_eq!(a.next(4 * P).0[0], Signal { text: "W9XYZ K1ABC RR73".into(), freq_hz: 700 });
+        assert!(matches!(&a.sent(4 * P)[..], [Event::Log(q)] if q.tx_hz == 700));
+    }
+
+    #[test]
+    fn works_selected_stations() {
+        let mut a = three();
+        let cq = |call: &str| heard(&format!("CQ {call} EN10"), -7);
+        // G4ABC transmits in even periods, so it cannot be worked with the others.
+        a.work(&[(1, cq("W9XYZ")), (1, cq("N0AA")), (2, cq("G4ABC"))], 2 * P).unwrap();
+        assert!(!a.status().cq_mode);
+        assert_eq!(a.status().waiting, ["G4ABC"]);
+        let (sent, events) = play(&mut a, 3, &[
+            &["K1ABC W9XYZ -01", "VE3AA N0AA -10"], // N0AA answers someone else
+            &["K1ABC W9XYZ RR73", "VE3AA N0AA RR73"], // and is free again
+            &["K1ABC N0AA -03"],
+            &["K1ABC N0AA RR73"],
+        ]);
+        assert_eq!(sent, [
+            "W9XYZ K1ABC R-07", "W9XYZ K1ABC 73 | N0AA K1ABC FN42", "N0AA K1ABC R-07", "N0AA K1ABC 73"
+        ]);
+        assert_eq!(logged(&events), ["W9XYZ", "N0AA"]);
+        // Now the other periods.
+        assert!(a.enabled() && a.next(12 * P).0.is_empty());
+        assert_eq!(one(&mut a, 13 * P).0.unwrap(), "G4ABC K1ABC FN42");
+        a.sent(13 * P);
+        a.heard(14, &[heard("K1ABC G4ABC -03", 0)], 14 * P);
+        assert_eq!(one(&mut a, 15 * P).0.unwrap(), "G4ABC K1ABC R+00");
+        a.sent(15 * P);
+        a.heard(16, &[heard("K1ABC G4ABC RR73", 0)], 16 * P);
+        assert_eq!(one(&mut a, 17 * P).0.unwrap(), "G4ABC K1ABC 73");
+        assert_eq!(a.sent(17 * P), [Event::Stopped("Contact complete".into())]);
+        assert!(!a.enabled());
+    }
+
+    #[test]
+    fn answered_by_a_station_that_sends_to_several() {
+        let both = [heard("K1ABC N0AA -03", 0), heard("W9XYZ N0AA -10", 0)];
+        for order in [[0, 1], [1, 0]] {
+            let list = order.map(|i| both[i].clone());
+            // A station we called.
+            let mut a = engine("K1ABC", "FN42");
+            a.answer(0, &heard("CQ N0AA EN10", -5), 0).unwrap();
+            assert!(a.heard(2, &list, 0).is_empty());
+            assert_eq!(upcoming(&a), "N0AA K1ABC R+00");
+            // One that called us, also when its messages come in two passes.
+            let mut a = engine("K1ABC", "FN42");
+            a.call_cq(true, 0).unwrap();
+            a.heard(1, &[heard("K1ABC G4ABC IO91", 0)], P);
+            a.heard(3, &list, 3 * P);
+            a.heard(3, &both[1..], 3 * P);
+            assert_eq!(a.status().waiting, ["N0AA"]);
+        }
+    }
+
+    #[test]
+    fn stations_can_be_added_one_at_a_time() {
+        let mut a = three();
+        let cq = |call: &str| (1, heard(&format!("CQ {call} EN10"), -7));
+        a.work(&[cq("W9XYZ")], P).unwrap();
+        a.next(2 * P);
+        // These are added while we are transmitting to the first.
+        for call in ["N0AA", "G4ABC", "VE3AA", "N0AA"] {
+            a.work(&[cq(call)], 2 * P + 5_000).unwrap();
+        }
+        a.sent(2 * P + 13_000);
+        let calls: Vec<String> = a.status().contacts.iter().map(|c| c.call.clone()).collect();
+        assert_eq!(calls, ["W9XYZ", "N0AA", "G4ABC"]);
+        assert_eq!(a.status().waiting, ["VE3AA"]);
+        assert_eq!(a.status().contacts[0].tries, 1);
+        assert_eq!(a.status().contacts[1].tries, 0, "not sent yet");
+        assert_eq!(a.next(4 * P).0.len(), 3);
+    }
+
+    #[test]
+    fn selected_stations_end() {
+        // Stations that never answer, and one that is never free.
+        let mut a = three();
+        let cq = |call: &str| heard(&format!("CQ {call} EN10"), -7);
+        a.work(&[(1, cq("W9XYZ")), (1, cq("N0AA")), (1, heard("W1AW G4ABC -10", 0))], P).unwrap();
+        let mut sent = 0;
+        for n in 1..60 {
+            sent += a.next(2 * n * P).0.len();
+            a.sent(2 * n * P);
+        }
+        assert_eq!(sent, 12);
+        assert!(!a.enabled());
+        // The operator can drop one, and it stays dropped.
+        a.work(&[(121, cq("W9XYZ")), (121, cq("N0AA"))], 121 * P).unwrap();
+        assert!(a.drop_station("N0AA").is_empty());
+        a.heard(123, &[heard("K1ABC N0AA -03", 0)], 123 * P);
+        assert_eq!(a.status().contacts.len(), 1);
+        assert_eq!(a.drop_station("W9XYZ"), [Event::Stopped("No stations left".into())]);
+    }
+
+    #[test]
+    fn a_late_decode_does_not_skip_a_message() {
+        let mut a = three();
+        a.call_cq(true, 0).unwrap();
+        a.heard(1, &[heard("K1ABC W9XYZ EN37", 0)], P);
+        a.next(2 * P);
+        a.sent(2 * P);
+        // Their answer is decoded only after we have begun repeating the report.
+        assert_eq!(one(&mut a, 4 * P).0.unwrap(), "W9XYZ K1ABC +00");
+        a.heard(3, &[heard("K1ABC W9XYZ R-05", 0)], 4 * P + 900);
+        assert!(a.sent(4 * P + 13_000).is_empty(), "logged before RR73 was sent");
+        assert_eq!(one(&mut a, 6 * P).0.unwrap(), "W9XYZ K1ABC RR73");
+        assert_eq!(logged(&a.sent(6 * P)), ["W9XYZ"]);
+    }
+
     #[test]
     fn logs_by_hand_only_once() {
         let mut a = engine("K1ABC", "FN42");
-        assert!(a.log_now(0).is_none());
+        assert!(a.log_now("W9XYZ", 0).is_none());
         a.answer(0, &heard("CQ W9XYZ EN37", -5), 0).unwrap();
-        assert_eq!(a.log_now(5).unwrap().call, "W9XYZ");
-        assert!(a.log_now(6).is_none());
+        assert_eq!(a.log_now("W9XYZ", 5).unwrap().call, "W9XYZ");
+        assert!(a.log_now("W9XYZ", 6).is_none());
     }
 
     #[test]

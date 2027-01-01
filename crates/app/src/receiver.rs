@@ -11,13 +11,13 @@ use std::{env, fs, io, thread};
 use flex::{AudioSocket, DAX_RATE, FRAMES_PER_PACKET, Halver, Radio, parse_audio, parse_meters};
 use logging::{Broadcaster, Logbook, PORT, PskReporter, Qso, Reporter, Spot, Utc};
 use modem::{Decode, DecodeRequest, Helper, Mode};
-use qso::{Engine, Finished, Heard, Status};
+use qso::{Engine, Finished, Heard, Signal, Status};
 
 use crate::bands::band_of;
 
 use crate::period::{Job, Periods};
 use crate::settings::{Settings, valid_call, valid_grid};
-use crate::spectrum::Spectrum;
+use crate::spectrum::{MAX_HZ, Spectrum};
 use crate::transmit::{self, Sending};
 
 /// Stop if SWR stays above this.
@@ -45,10 +45,15 @@ pub enum Command {
     CallCq { first: bool },
     /// Reply to a decoded message from the period starting at `start_ms`.
     Answer { start_ms: u64, heard: Heard },
-    /// Go on with the current contact.
+    /// Work all these stations, given as in `Answer`, along with any others.
+    Work(Vec<(u64, Heard)>),
+    /// Go on with the current contacts.
     Resume,
     Stop,
-    LogNow,
+    /// Log a contact in progress, by callsign.
+    LogNow(String),
+    /// Stop working one station.
+    Drop(String),
     /// Send a logged contact to the logging program again.
     Resend(Box<Qso>),
 }
@@ -66,8 +71,8 @@ pub enum Event {
     Problem(String),
     Spotted(usize),
     Qso(Status),
-    /// A transmission started, or ended if None.
-    Sending(Option<String>),
+    /// A transmission of these signals started, or ended if there are none.
+    Sending(Vec<Signal>),
     /// Transmit power setting of the radio.
     Power(u32),
     Meters { watts: f32, swr: f32 },
@@ -272,15 +277,25 @@ impl Link {
                 }
                 Ok(Command::CallCq { first }) => self.engine.call_cq(first, now),
                 Ok(Command::Answer { start_ms, heard }) => self.engine.answer(start_ms / self.period_ms(), &heard, now),
+                Ok(Command::Work(list)) => {
+                    let period_ms = self.period_ms();
+                    let list: Vec<_> = list.into_iter().map(|(start_ms, h)| (start_ms / period_ms, h)).collect();
+                    self.engine.work(&list, now)
+                }
+                Ok(Command::Drop(call)) => {
+                    let events = self.engine.drop_station(&call);
+                    self.handle(events);
+                    Ok(())
+                }
                 Ok(Command::Resume) => self.engine.resume(now),
                 Ok(Command::Stop) => {
                     self.engine.stop();
                     Ok(())
                 }
-                Ok(Command::LogNow) => {
-                    match self.engine.log_now(now) {
+                Ok(Command::LogNow(call)) => {
+                    match self.engine.log_now(&call, now) {
                         Some(f) => self.log(&f),
-                        None => self.out.send(Event::Problem("There is no unlogged contact".into())),
+                        None => self.out.send(Event::Problem("That contact is already logged".into())),
                     }
                     Ok(())
                 }
@@ -321,7 +336,7 @@ impl Link {
     fn log(&mut self, f: &Finished) {
         let report = |r: Option<i32>| r.map_or(String::new(), |n| format!("{n:+03}"));
         let s = &self.controls.settings;
-        let freq_hz = self.dial_hz + u64::from(self.controls.tx_hz);
+        let freq_hz = self.dial_hz + u64::from(f.tx_hz);
         let q = Qso {
             call: f.call.clone(),
             grid: f.grid.clone(),
@@ -396,7 +411,7 @@ impl Link {
             // If this fails, the next connection tries again.
             self.left_keyed = radio.set_transmit(false).is_err();
         }
-        self.out.send(Event::Sending(None));
+        self.out.send(Event::Sending(Vec::new()));
         result
     }
 
@@ -474,6 +489,8 @@ impl Link {
                 dial = new;
             }
             periods.set(self.mode(), dial.0);
+            let highest = highest_tx_hz(radio).map_or(MAX_HZ as u32, |h| h.min(MAX_HZ as u32)).saturating_sub(100);
+            self.engine.set_signals(self.controls.settings.signals, self.controls.tx_hz, highest);
             while let Ok(d) = self.decoded.try_recv() {
                 if d.mode == self.mode() {
                     let period = d.start_ms / self.period_ms();
@@ -505,12 +522,12 @@ impl Link {
                 }
                 if let Some(job) = periods.push(arrived, &samples) {
                     // The decoder tries hardest here.
-                    let listen = Some(self.engine.status().freq_hz).filter(|f| *f > 0).unwrap_or(self.controls.rx_hz);
+                    let (his_call, listen, progress) = self.engine.focus().unwrap_or(("", self.controls.rx_hz, 0));
                     let _ = self.jobs.send(DecodeJob {
                         job,
                         controls: Controls { rx_hz: listen, ..self.controls.clone() },
-                        his_call: self.engine.status().call,
-                        progress: self.engine.progress(),
+                        his_call: his_call.into(),
+                        progress,
                     });
                 }
             }
@@ -544,7 +561,7 @@ impl Link {
         if self.sending.take().is_some() || radio.keyed() {
             radio.set_transmit(false)?;
             self.high_swr = None;
-            self.out.send(Event::Sending(None));
+            self.out.send(Event::Sending(Vec::new()));
         }
         Ok(())
     }
@@ -589,10 +606,10 @@ impl Link {
             return Ok(());
         }
         self.considered = period;
-        let (message, events) = self.engine.next(now);
+        let (signals, events) = self.engine.next(now);
         self.handle(events);
-        if let Some(text) = message
-            && let Err(e) = self.begin(radio, slice, text, period * self.period_ms())
+        if !signals.is_empty()
+            && let Err(e) = self.begin(radio, slice, signals, period * self.period_ms())
         {
             self.abort(radio, format!("Not transmitting: {e}"))?;
         }
@@ -626,7 +643,7 @@ impl Link {
         }
     }
 
-    fn begin(&mut self, radio: &mut Radio, slice: u32, text: String, period_start: u64) -> io::Result<()> {
+    fn begin(&mut self, radio: &mut Radio, slice: u32, signals: Vec<Signal>, period_start: u64) -> io::Result<()> {
         let refuse = |why: &str| Err(io::Error::other(why.to_string()));
         let s = &radio.state.slices[&slice];
         if s.get("mode") != "DIGU" {
@@ -639,31 +656,36 @@ impl Link {
         if !matches!(lock.get("state").map_or("", String::as_str), "READY" | "RECEIVE") {
             return refuse(&format!("the radio is not ready ({})", lock.get("reason").map_or("no reason given", String::as_str)));
         }
-        let highest = radio.state.transmit.get("hi").and_then(|h| h.parse::<u32>().ok()).unwrap_or(u32::MAX);
         let mode = self.mode();
-        if self.controls.tx_hz + 100 > highest {
+        if let Some(highest) = highest_tx_hz(radio)
+            && signals.iter().any(|s| s.freq_hz + 100 > highest)
+        {
             return refuse(&format!("the radio's transmit filter ends at {highest} Hz; choose a lower transmit frequency"));
         }
 
         let stream = self.prepare(radio)?;
-        let encoded = match self.encoder.as_mut().expect("started by prepare").encode(mode, &text) {
-            Ok(e) => e,
-            Err(e) => {
-                self.encoder = None;
-                return Err(e);
+        let mut parts = Vec::new();
+        for s in &signals {
+            let encoded = match self.encoder.as_mut().expect("started by prepare").encode(mode, &s.text) {
+                Ok(e) => e,
+                Err(e) => {
+                    self.encoder = None;
+                    return Err(e);
+                }
+            };
+            let plain = |t: &str| t.replace(['<', '>'], "");
+            if plain(&encoded.sent) != plain(&s.text) {
+                return refuse(&format!("\"{}\" would be sent as \"{}\"", s.text, encoded.sent));
             }
-        };
-        let plain = |t: &str| t.replace(['<', '>'], "");
-        if plain(&encoded.sent) != plain(&text) {
-            return refuse(&format!("\"{text}\" would be sent as \"{}\"", encoded.sent));
+            parts.push(modem::synthesize(mode, &encoded.tones, f64::from(s.freq_hz), DAX_RATE));
         }
-        let signal = modem::synthesize(mode, &encoded.tones, f64::from(self.controls.tx_hz), DAX_RATE);
+        let signal = transmit::combine(parts);
 
         let socket = radio.audio_socket()?;
         (self.watts, self.swr, self.high_swr) = (0.0, 1.0, None);
         radio.set_transmit(true)?;
         let wait = (period_start + transmit::start_delay_ms(mode)) as i64 - now_ms() as i64;
-        self.out.send(Event::Sending(Some(text)));
+        self.out.send(Event::Sending(signals));
         self.sending = Some(transmit::send(socket, stream, signal, wait));
         Ok(())
     }
@@ -701,6 +723,11 @@ impl Link {
         }
         Ok(())
     }
+}
+
+/// Where the radio's transmit filter ends.
+fn highest_tx_hz(radio: &Radio) -> Option<u32> {
+    radio.state.transmit.get("hi")?.parse().ok()
 }
 
 /// Read the radio's packets on their own thread, so none are lost.

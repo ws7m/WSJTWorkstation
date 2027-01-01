@@ -4,5 +4,5 @@
 mod engine;
 mod message;
 
-pub use engine::{Engine, Event, Finished, Heard, Status, is_standard};
+pub use engine::{Engine, Event, Finished, Heard, MAX_SIGNALS, Signal, Status, Working, is_standard};
 pub use message::{Filter, Parsed, Payload, base_call, is_to, parse};

@@ -1,8 +1,8 @@
 # WSJTWorkstation
 
 A single-window FT8/FT4 workstation in Rust, using the WSJT-X decoders.
-See [PLAN.md](PLAN.md). The app makes FT8 and FT4 contacts one at a time and
-logs them. Transmitting is new: try it into a dummy load first.
+See [PLAN.md](PLAN.md). The app makes FT8 and FT4 contacts, up to five at once,
+and logs them. Transmitting is new: try it into a dummy load first.
 
 ## Layout
 
@@ -35,9 +35,14 @@ has a DAX channel. If none is open, it makes its own slice. Settings are kept in
 
 - Click a decode or the waterfall to receive there; right-click the waterfall to
   transmit there.
-- Double-click a station to call it, or press Call CQ to work everyone who answers.
-  Callers wait in a queue; when it is empty the app calls CQ again, until you stop it.
+- Double-click each station you want to work, and the app works them together. Those
+  that transmit in the other periods, or are busy, are called when it is possible.
+- Or press Call CQ to work everyone who answers.
+  Several are worked at once, each on the frequency where it called. Others wait in a
+  queue; when nobody is left the app calls CQ again, until you stop it.
   Stay at the radio: calling CQ has no time limit.
+- **Stations at once** sets the most signals to send together. They share the power:
+  each of two gets a quarter of what one signal would have, and each of three a ninth.
 - **STOP TX or Esc stops transmitting at once.** Transmitting also stops when SWR
   stays above 3 and when the band or frequency changes. After calling a station from
   the list, it stops when the contact ends or after 6 unanswered calls.
