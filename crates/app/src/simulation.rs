@@ -36,6 +36,8 @@ struct Faults {
     tuner_blocks: bool,
     /// The other stations call CQ POTA, not plain CQ.
     they_are_in_parks: bool,
+    /// The first station calls us, though we have not called CQ.
+    first_calls_us: bool,
 }
 
 #[derive(Default)]
@@ -163,7 +165,10 @@ fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: Pat
         .map(|(call, (tone_hz, first))| {
             let mut engine = Engine::new(period_ms);
             engine.configure(call, "EN37", period_ms);
-            if calls_cq {
+            if faults.first_calls_us && call == "W9XYZ" {
+                let us = Heard { message: "CQ K1ABC FN42".into(), snr_db: 0, freq_hz: 1200, doubtful: false };
+                engine.answer(1, &us, now_ms()).unwrap();
+            } else if calls_cq {
                 engine.call_cq(first, if faults.they_are_in_parks { "POTA" } else { "" }, now_ms()).unwrap();
             }
             Station { call: call.into(), engine, signal: None, tone_hz, considered: 0, worked: false }
@@ -505,6 +510,16 @@ fn auto_answers() {
     s.send(Command::AutoAnswer(true));
     check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Listen);
     assert_eq!(s.most.get(), 2, "signals at once");
+}
+
+/// One station calls us while another calls CQ.
+#[test]
+#[ignore = "takes about a minute"]
+fn auto_answer_works_a_caller() {
+    let faults = Faults { first_calls_us: true, ..Default::default() };
+    let s = Simulation::start("caller", Mode::Ft4, "W9XYZ N0AA", false, true, faults);
+    s.send(Command::AutoAnswer(true));
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700)], Then::Listen);
 }
 
 /// Two can be worked together. G4ABC transmits in the other periods.

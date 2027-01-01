@@ -255,7 +255,7 @@ Safety rules:
 
 Added at the operator's request (2027-01-01), for use at the controls, like automatic CQ.
 
-- **Order:** the strongest station calling CQ in the period just heard, from those not worked on the band in 8 hours. Callers and chosen stations come first.
+- **Order:** the strongest station calling CQ in the period just heard, from those not worked on the band in 8 hours. Callers and chosen stations come first, and a caller takes the place of a station that has not replied to us.
 - **Both periods:** it cannot hear the periods it transmits in. So when it starts, when nobody is left, and after 5 minutes, it lets contacts finish and listens to both before choosing. After 5 minutes the other side gets its turn if anyone is calling there, even if weaker; choosing the strongest every time could keep it on one side for hours.
 - **Directed CQs are skipped,** such as CQ DX, a continent, a state or a contest. Plain CQ and activities such as SOTA are answered (`FOR_ANYONE` in the engine). CQ POTA has its own switch.
 - **Off** at start, and after STOP TX, a lost connection, or a change of band or mode.

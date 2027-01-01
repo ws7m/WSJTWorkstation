@@ -577,7 +577,7 @@ impl App {
                     self.send(Command::Resume);
                 }
                 let mut auto = self.qso.auto;
-                let tip = "Work every station calling CQ that was not worked on this band in the last 8 hours, strongest first. Skips directed calls such as CQ DX, and CQ POTA unless Auto work POTA is on. STOP TX switches it off.";
+                let tip = "Work everyone who calls me, and every station calling CQ that was not worked on this band in the last 8 hours, strongest first. Skips directed calls such as CQ DX, and CQ POTA unless Auto work POTA is on. STOP TX switches it off.";
                 if ui.checkbox(&mut auto, "Auto answer").on_hover_text(tip).changed() {
                     self.send(Command::AutoAnswer(auto));
                 }

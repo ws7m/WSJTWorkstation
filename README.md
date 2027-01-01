@@ -67,8 +67,8 @@ database. If it is missing, the app makes it again from `log.adi`.
   are prevented. When a fault switches transmitting off, the reason stays on the screen.
   `messages.txt`, beside the log, keeps these messages with their times.
 - The waterfall stops while you transmit, apart from the line that starts each period.
-- **Auto answer** works every station calling CQ that was not worked on the band in the
-  last 8 hours, strongest first, up to Stations at once. Stations that do not reply are
+- **Auto answer** works every station that calls you, and then every station calling CQ that
+  was not worked on the band in the last 8 hours, strongest first, up to Stations at once. Stations that do not reply are
   left alone for 5 minutes. It changes between even and odd periods by itself, at once when
   nobody is left on one side, and about every 5 minutes when there are stations on both.
   Directed calls, such as CQ DX or CQ EU, are skipped; double-click

@@ -5,9 +5,10 @@
 //! everyone who answers is worked, and CQ resumes when nobody is left, until
 //! the operator stops it. Without CQ, transmitting ends with the last contact.
 //!
-//! Auto answer calls stations that are calling CQ, strongest first, whenever
-//! there is room, until it is switched off. Stations calling CQ POTA are called
-//! only if that is switched on too, and then also in CQ mode.
+//! Auto answer works everyone who calls us, and calls stations that are calling
+//! CQ, strongest first, whenever there is room, until it is switched off.
+//! Stations calling CQ POTA are called only if that is switched on too, and then
+//! also in CQ mode.
 
 use std::collections::HashSet;
 
@@ -106,6 +107,8 @@ struct Contact {
     logged: bool,
     /// Selected from the list: if they answer someone else, wait for them.
     selected: bool,
+    /// We chose to call them, so they can make way for a station calling us.
+    picked: bool,
     tries: u32,
     active_ms: u64,
     /// Latest period in which they answered us.
@@ -226,10 +229,16 @@ impl Contact {
             start_ms: now_ms,
             logged: false,
             selected: false,
+            picked: false,
             tries: 0,
             active_ms: now_ms,
             answered: None,
         }
+    }
+
+    /// In the queue: they called us, rather than being chosen by the operator.
+    fn is_caller(&self) -> bool {
+        !self.selected && self.answered.is_some()
     }
 
     fn is(&self, call: &str) -> bool {
@@ -391,7 +400,7 @@ impl Engine {
         self.queue.retain(|w| !w.contact.is(&p.from));
         let to_me = self.is_me(&p.to);
         if let Some(mut c) = known {
-            (c.due, c.tries, c.active_ms) = (true, 0, now_ms);
+            (c.due, c.tries, c.active_ms, c.picked) = (true, 0, now_ms, false);
             if self.contacts.is_empty() {
                 self.parity = (period + 1) % 2;
             }
@@ -619,8 +628,8 @@ impl Engine {
             self.queue[i].contact.clone()
         } else {
             let past = self.past.iter().find(|c| c.is(&p.from));
-            // Without CQ, only stations we have called are of interest.
-            if past.is_none() && !self.cq_mode {
+            // Without CQ or auto answer, only stations we have called are of interest.
+            if past.is_none() && !self.cq_mode && !self.auto {
                 return;
             }
             match (p.payload, past) {
@@ -662,7 +671,7 @@ impl Engine {
         });
         // First those the operator chose, in order, then callers by strength.
         self.queue.sort_by_key(|w| {
-            let caller = !w.contact.selected && w.contact.answered.is_some();
+            let caller = w.contact.is_caller();
             (caller, if caller { -w.contact.snr_db } else { 0 })
         });
         while self.contacts.len() < self.signals {
@@ -690,6 +699,17 @@ impl Engine {
             self.parity = self.cq_parity;
         }
         events
+    }
+
+    /// Stop calling stations that have not replied, as needed for those who are
+    /// calling us in the same periods.
+    fn make_way(&mut self) {
+        let callers = self.queue.iter().filter(|w| w.ready && w.parity == self.parity && w.contact.is_caller()).count();
+        while self.contacts.len() + callers > self.signals {
+            let silent = self.contacts.iter().enumerate().filter(|(_, c)| c.picked && c.step == Step::Call);
+            let Some((i, _)) = silent.max_by_key(|(_, c)| (c.tries, -c.snr_db)) else { break };
+            self.contacts.remove(i);
+        }
     }
 
     /// Stations we may call by ourselves, heard in this period, strongest first:
@@ -754,13 +774,16 @@ impl Engine {
         } else if period % 2 != self.parity || (!self.cq_mode && turn_over && self.turn_ms.is_some()) {
             return; // let these finish, then compare
         }
-        // Stations that we can only work in the other periods get a turn.
-        if self.queue.iter().any(|w| w.ready && w.parity != self.parity && now_ms.saturating_sub(w.since_ms) > FAIR_MS) {
+        // Stations that we can only work in the other periods get a turn, at once
+        // if they are calling us.
+        let waited = |w: &Waiting| w.contact.is_caller() || now_ms.saturating_sub(w.since_ms) > FAIR_MS;
+        if self.queue.iter().any(|w| w.ready && w.parity != self.parity && waited(w)) {
             return;
         }
         for c in found.into_iter().take(self.signals.saturating_sub(self.contacts.len())) {
             let mut contact = Contact::new(&c.call, &c.heard, &c.grid, Step::Call, now_ms);
             contact.tx_hz = self.free_near(contact.want_hz);
+            contact.picked = true;
             self.turn_ms.get_or_insert(now_ms);
             self.contacts.push(contact);
         }
@@ -848,6 +871,7 @@ impl Engine {
             }
         }
         if self.enabled {
+            self.make_way();
             events.extend(self.fill(now_ms, None));
             self.pick(now_ms);
             events.extend(self.check_idle("No stations left"));
@@ -1548,6 +1572,48 @@ mod tests {
         assert_eq!(a.next(14 * P).0[0].text, "W9XYZ K1ABC FN42");
         a.sent(14 * P + 13_000);
         assert!(!a.is_our_period(15), "only after every contact has ended");
+    }
+
+    #[test]
+    fn auto_answer_works_those_who_call_us() {
+        let sent = |a: &mut Engine, n: u64| a.next(n * P).0.into_iter().map(|s| s.text).collect::<Vec<_>>();
+        let mut a = three();
+        a.set_auto(true, 0).unwrap();
+        // Nobody calls CQ. Two stations call us, one doubtfully.
+        a.heard(10, &[], 11 * P);
+        a.heard(11, &[heard("K1ABC W9XYZ EN37", -12), Heard { doubtful: true, ..heard("K1ABC N0AA EN10", 0) }], 12 * P);
+        assert_eq!(sent(&mut a, 12), ["W9XYZ K1ABC -12"]);
+        a.sent(12 * P + 13_000);
+        a.heard(13, &[heard("K1ABC W9XYZ R-05", -12)], 14 * P);
+        assert_eq!(sent(&mut a, 14), ["W9XYZ K1ABC RR73"]);
+        assert!(matches!(&a.sent(14 * P + 13_000)[..], [Event::Log(f)] if f.call == "W9XYZ"));
+        assert!(a.enabled());
+
+        // Callers take the places of stations that have not replied to us.
+        let mut a = three();
+        a.set_auto(true, 0).unwrap();
+        a.heard(10, &[], 11 * P);
+        a.heard(11, &cqs(&[("VE3AA", 9), ("G4ABC", 5), ("N0AA", 1)]), 12 * P);
+        assert_eq!(sent(&mut a, 12).len(), 3);
+        a.sent(12 * P + 13_000);
+        let list = [heard("K1ABC G4ABC -08", 5), heard("K1ABC W9XYZ EN37", -20), heard("K1ABC W1AW FN31", -3)];
+        a.heard(13, &list[1..], 14 * P - 1000);
+        a.heard(13, &list, 14 * P); // the last pass brings G4ABC's reply
+        let mut calls_now = sent(&mut a, 14);
+        calls_now.sort();
+        assert_eq!(calls_now, ["G4ABC K1ABC R+05", "W1AW K1ABC -03", "W9XYZ K1ABC -20"]);
+
+        // One in the other periods: call no more CQ stations here first.
+        let mut a = three();
+        a.set_auto(true, 0).unwrap();
+        a.heard(10, &[heard("K1ABC W9XYZ EN37", -12)], 10 * P + 14_000);
+        assert_eq!(sent(&mut a, 11), ["W9XYZ K1ABC -12"]);
+
+        // With auto answer off, a stranger's call starts nothing.
+        let mut a = three();
+        a.work(&[(11, heard("CQ N0AA EN10", 0))], 12 * P).unwrap();
+        a.heard(13, &[heard("K1ABC W9XYZ EN37", -12)], 14 * P);
+        assert_eq!(calls(&a), ["N0AA"]);
     }
 
     /// Strong stations in the even periods must not keep us from the odd ones.
