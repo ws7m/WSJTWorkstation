@@ -111,17 +111,17 @@ pub fn is_to(p: &Parsed, my_call: &str) -> bool {
 pub struct Filter {
     pub cq: bool,
     pub pota: bool,
-    /// Words separated by spaces; a message matches if it contains any of them.
+    /// Callsigns or other text, separated by commas or spaces. A message
+    /// matches if it contains any of them.
     pub text: String,
 }
 
 impl Filter {
-    pub fn shows(&self, message: &str, p: &Parsed, my_call: &str) -> bool {
-        if is_to(p, my_call) {
-            return true; // never hide a station calling us
-        }
+    /// Only what matches, even if a station is calling us: those have a list
+    /// of their own.
+    pub fn shows(&self, message: &str, p: &Parsed) -> bool {
         let text = self.text.to_uppercase();
-        let mut words = text.split_whitespace().peekable();
+        let mut words = text.split([',', ';', ' ', '\t']).filter(|w| !w.is_empty()).peekable();
         (!self.cq || p.cq)
             && (!self.pota || p.cq_tag == "POTA")
             && (words.peek().is_none() || words.any(|w| message.contains(w)))
@@ -176,13 +176,18 @@ mod tests {
     }
 
     #[test]
-    fn filters_but_never_hides_a_caller() {
-        let shows = |f: &Filter, m: &str| f.shows(m, &parse(m), "K1ABC/P");
+    fn filters() {
+        let shows = |f: &Filter, m: &str| f.shows(m, &parse(m));
         let cq = Filter { cq: true, ..Default::default() };
         assert!(shows(&cq, "CQ W9XYZ EN37") && !shows(&cq, "N0AA W9XYZ EN37"));
-        assert!(shows(&cq, "K1ABC W9XYZ -10"));
+        assert!(!shows(&cq, "K1ABC W9XYZ -10"));
         let pota = Filter { pota: true, ..Default::default() };
-        assert!(shows(&pota, "CQ POTA W9XYZ EN37") && !shows(&pota, "CQ W9XYZ EN37"));
+        assert!(shows(&pota, "CQ POTA W9XYZ EN37") && !shows(&pota, "CQ W9XYZ EN37") && !shows(&pota, "K1ABC W9XYZ EN37"));
+        for list in ["w9xyz,VE3AA", " W9XYZ , ve3aa, ", "W9XYZ VE3AA"] {
+            let f = Filter { text: list.into(), ..Default::default() };
+            assert!(shows(&f, "CQ W9XYZ EN37") && shows(&f, "N0AA VE3AA -10") && !shows(&f, "K1ABC N0AA -10"), "{list}");
+        }
+        assert!(shows(&Filter { text: " , ".into(), ..Default::default() }, "CQ N0AA EN37"));
         let text = Filter { text: "ve3 xyz".into(), ..Default::default() };
         assert!(shows(&text, "CQ W9XYZ EN37") && shows(&text, "CQ VE3AA FN03") && !shows(&text, "CQ N0AA EN37"));
         assert!(shows(&Filter::default(), "TNX BOB 73 GL"));

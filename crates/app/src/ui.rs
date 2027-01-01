@@ -391,16 +391,15 @@ impl App {
             ui.strong("Band activity");
             ui.toggle_value(&mut self.filter.cq, "CQ");
             ui.toggle_value(&mut self.filter.pota, "POTA");
-            ui.add(egui::TextEdit::singleline(&mut self.filter.text).hint_text("Filter: calls or words").desired_width(150.0));
+            ui.add(egui::TextEdit::singleline(&mut self.filter.text).hint_text("Calls or text, with commas").desired_width(150.0));
             if (self.filter.cq || self.filter.pota || !self.filter.text.is_empty()) && ui.button("Show all").clicked() {
                 self.filter = Filter::default();
             }
         });
-        let my_call = &self.settings.call;
         let shown: Vec<usize> = (0..self.lines.len())
             .filter(|i| {
                 let l = &self.lines[*i];
-                !l.mine && self.filter.shows(&l.decode.message, &l.parsed, my_call)
+                !l.mine && self.filter.shows(&l.decode.message, &l.parsed)
             })
             .collect();
         let click = self.list(ui, "band", &shown);

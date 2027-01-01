@@ -83,7 +83,7 @@ WSJT-X deliberately stops transmitting after a QSO, except in Fox mode (`cease_a
 ### 2. Filtering
 
 - Filter by CQ, callsign, and text such as POTA. WSJT-X already has CQ-only, include/exclude words and continent filters.
-- Filters affect display only. A station calling us always appears.
+- Filters affect display only, and the band list shows only what matches. Stations calling us always appear in the list on the right.
 
 ### 3. Logging
 
