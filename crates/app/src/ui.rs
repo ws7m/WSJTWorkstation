@@ -582,7 +582,7 @@ impl App {
                     self.send(Command::AutoAnswer(auto));
                 }
                 let mut pota = self.qso.pota;
-                let tip = "Listen for stations calling CQ POTA and work those not worked on this band in the last 8 hours, strongest first. Works alone, with Auto answer, or while calling CQ. STOP TX switches it off.";
+                let tip = "Listen for stations calling CQ POTA and work those not worked on this band in the last 8 hours, strongest first. Also works everyone who calls me. Works alone, with Auto answer, or while calling CQ. STOP TX switches it off.";
                 if ui.checkbox(&mut pota, "Auto work POTA").on_hover_text(tip).changed() {
                     self.send(Command::AutoPota(pota));
                 }

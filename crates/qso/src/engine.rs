@@ -8,7 +8,8 @@
 //! Auto answer works everyone who calls us, and calls stations that are calling
 //! CQ, strongest first, whenever there is room, until it is switched off.
 //! Stations calling CQ POTA have their own switch, which works alone, with auto
-//! answer, and in CQ mode.
+//! answer, and in CQ mode. If they answer someone else first, we wait for them.
+//! With it on, everyone who calls us is worked too.
 
 use std::collections::HashSet;
 
@@ -109,6 +110,8 @@ struct Contact {
     selected: bool,
     /// We chose to call them, so they can make way for a station calling us.
     picked: bool,
+    /// They called CQ POTA, and we chose to call them.
+    pota: bool,
     tries: u32,
     active_ms: u64,
     /// Latest period in which they answered us.
@@ -232,6 +235,7 @@ impl Contact {
             logged: false,
             selected: false,
             picked: false,
+            pota: false,
             tries: 0,
             active_ms: now_ms,
             answered: None,
@@ -403,7 +407,7 @@ impl Engine {
         self.queue.retain(|w| !w.contact.is(&p.from));
         let to_me = self.is_me(&p.to);
         if let Some(mut c) = known {
-            (c.due, c.tries, c.active_ms, c.picked) = (true, 0, now_ms, false);
+            (c.due, c.tries, c.active_ms, c.picked, c.pota) = (true, 0, now_ms, false, false);
             if self.contacts.is_empty() {
                 self.parity = (period + 1) % 2;
             }
@@ -481,6 +485,7 @@ impl Engine {
     pub fn set_pota(&mut self, on: bool, now_ms: u64) -> Result<Vec<Event>, String> {
         if !on {
             self.pota = false;
+            self.queue.retain(|w| !w.contact.pota);
             return Ok(self.check_idle("Auto work POTA is off").into_iter().collect());
         }
         self.start_choosing(now_ms)?;
@@ -596,10 +601,16 @@ impl Engine {
                 self.contacts[i].answered = Some(period);
                 events.extend(self.advance(i, p.payload, h, &p.grid, now_ms));
             } else if !p.to.is_empty() && self.contacts[i].step == Step::Call && !h.doubtful {
+                let c = &self.contacts[i];
+                let wait = c.selected || c.pota;
+                if wait && is_free(p) {
+                    continue; // they are finishing with someone, so go on calling
+                }
                 // Calling would now interfere with their contact.
-                let why = format!("{} answered {}", self.contacts[i].call, p.to);
-                if self.contacts[i].selected {
-                    let contact = self.contacts.remove(i);
+                let why = format!("{} answered {}", c.call, p.to);
+                if wait {
+                    let mut contact = self.contacts.remove(i);
+                    contact.answered = None;
                     self.queue.push(Waiting { contact, parity: self.parity, ready: false, heard_ms: now_ms, since_ms: now_ms });
                     events.push(Event::Note(format!("{why}; waiting for them to finish")));
                 } else {
@@ -638,8 +649,9 @@ impl Engine {
             self.queue[i].contact.clone()
         } else {
             let past = self.past.iter().find(|c| c.is(&p.from));
-            // Without CQ or auto answer, only stations we have called are of interest.
-            if past.is_none() && !self.cq_mode && !self.auto {
+            // Unless calling CQ or choosing stations, only those we have called are
+            // of interest.
+            if past.is_none() && !self.cq_mode && !self.chooses() {
                 return;
             }
             match (p.payload, past) {
@@ -679,10 +691,12 @@ impl Engine {
             }
             keep
         });
-        // First those the operator chose, in order, then callers by strength.
-        self.queue.sort_by_key(|w| {
-            let caller = w.contact.is_caller();
-            (caller, if caller { -w.contact.snr_db } else { 0 })
+        // First those the operator chose, in order, then callers by strength, then
+        // those in parks who were busy.
+        self.queue.sort_by_key(|w| match &w.contact {
+            c if c.is_caller() => (1, -c.snr_db),
+            c if c.pota => (2, -c.snr_db),
+            _ => (0, 0),
         });
         while self.contacts.len() < self.signals {
             let other = |w: &Waiting| w.parity != self.parity;
@@ -794,6 +808,7 @@ impl Engine {
             let mut contact = Contact::new(&c.call, &c.heard, &c.grid, Step::Call, now_ms);
             contact.tx_hz = self.free_near(contact.want_hz);
             contact.picked = true;
+            contact.pota = c.tag == "POTA";
             self.turn_ms.get_or_insert(now_ms);
             self.contacts.push(contact);
         }
@@ -1707,8 +1722,8 @@ mod tests {
             let mut a = three();
             a.set_pota(true, 0).unwrap();
             assert!(a.enabled() && a.status().pota && !a.status().auto);
-            // Plain CQs, and someone calling us, are left alone.
-            let others = [heard("CQ VE3AA EN10", 5), heard("K1ABC W9XYZ EN37", 3)];
+            // Plain CQs are left alone.
+            let others = [heard("CQ VE3AA EN10", 5)];
             for n in 10..14 {
                 a.heard(n, &others, (n + 1) * P);
                 assert!(a.next((n + 1) * P).0.is_empty());
@@ -1746,6 +1761,56 @@ mod tests {
         assert!(a.set_auto(false, 0).unwrap().is_empty() && a.enabled());
         a.set_auto(true, 0).unwrap();
         assert!(a.set_pota(false, 0).unwrap().is_empty() && a.enabled());
+    }
+
+    #[test]
+    fn waits_for_a_busy_pota_station() {
+        let sent = |a: &mut Engine, n: u64| {
+            let list: Vec<String> = a.next(n * P).0.into_iter().map(|s| s.text).collect();
+            a.sent(n * P + 13_000);
+            list
+        };
+        let start = || {
+            let mut a = three();
+            a.set_pota(true, 0).unwrap();
+            a.heard(10, &[], 11 * P);
+            a.heard(11, &[heard("CQ POTA W8AA EN82", -5)], 12 * P);
+            assert_eq!(sent(&mut a, 12), ["W8AA K1ABC FN42"]);
+            a
+        };
+        // It answers someone else, twice, without calling CQ in between.
+        let mut a = start();
+        let busy = [heard("N0AA W8AA -10", -5)];
+        assert_eq!(a.heard(13, &busy, 14 * P - 1000), [Event::Note("W8AA answered N0AA; waiting for them to finish".into())]);
+        assert!(a.heard(13, &busy, 14 * P).is_empty(), "the last pass repeats it");
+        assert!(sent(&mut a, 14).is_empty());
+        assert_eq!(a.status().waiting, ["W8AA"]);
+        a.heard(15, &[heard("N0AA W8AA RR73", -5)], 16 * P);
+        assert_eq!(sent(&mut a, 16), ["W8AA K1ABC FN42"]);
+        a.heard(17, &[heard("VE3AA W8AA -12", -5)], 18 * P);
+        assert!(sent(&mut a, 18).is_empty());
+        a.heard(19, &[heard("VE3AA W8AA RR73", -5)], 20 * P);
+        assert_eq!(sent(&mut a, 20), ["W8AA K1ABC FN42"]);
+        // We missed that it was busy, and hear only the end.
+        a.heard(21, &[heard("G4ABC W8AA 73", -5)], 22 * P);
+        assert_eq!(sent(&mut a, 22), ["W8AA K1ABC FN42"]);
+        a.heard(23, &[heard("K1ABC W8AA -08", -5)], 24 * P);
+        assert_eq!(sent(&mut a, 24), ["W8AA K1ABC R-05"]);
+
+        // While it is busy, someone calls us, and is worked.
+        let mut a = start();
+        a.heard(13, &[busy[0].clone(), heard("K1ABC KO6AA DM13", -15)], 14 * P);
+        assert_eq!(sent(&mut a, 14), ["KO6AA K1ABC -15"]);
+        a.heard(15, &[heard("N0AA W8AA RR73", -5), heard("K1ABC KO6AA R-09", -15)], 16 * P);
+        let mut both = sent(&mut a, 16);
+        both.sort();
+        assert_eq!(both, ["KO6AA K1ABC RR73", "W8AA K1ABC FN42"]);
+
+        // With everyone busy, switching it off ends it.
+        let mut a = start();
+        a.heard(13, &busy, 14 * P);
+        assert_eq!(a.set_pota(false, 14 * P).unwrap(), [Event::Stopped("Auto work POTA is off".into())]);
+        assert!(!a.enabled());
     }
 
     #[test]

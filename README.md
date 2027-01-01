@@ -55,8 +55,9 @@ database. If it is missing, the app makes it again from `log.adi`.
 - **Auto work POTA** listens for stations sending `CQ POTA`, in both even and odd periods, and
   works those not worked on the band in the last 8 hours, strongest first. It works alone,
   with Auto answer, or while calling CQ, when it hears only the periods between your CQs and
-  those who answer you come first. Stations that do not reply are left alone for 5 minutes.
-  Auto answer skips parks unless this is on. STOP TX, or changing band or mode, switches it
+  those who answer you come first. If a park answers someone else, the app waits and calls
+  again when they finish. It also works everyone who calls you. Stations that do not reply
+  are left alone for 5 minutes. Auto answer skips parks unless this is on. STOP TX, or changing band or mode, switches it
   off, and it is off when the app starts.
 - Call CQ POTA is the same as Call CQ, but sends `CQ POTA`. Enter your park in Settings, and every
   contact is logged with it (`MY_SIG` and `MY_SIG_INFO`) until you clear it.

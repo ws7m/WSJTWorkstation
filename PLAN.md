@@ -262,7 +262,7 @@ Added at the operator's request (2027-01-01), for use at the controls, like auto
 
 ## Auto work POTA
 
-Added at the operator's request (2027-01-01), as a checkbox. It works alone, with auto answer, and in CQ mode. Alone, it works only stations sending CQ POTA that were not worked on the band in 8 hours, in either period, by auto answer's rules. In CQ mode it hears only the periods between our CQs, comes after those who answer our CQ, and gives up after 3 calls so that CQ goes on.
+Added at the operator's request (2027-01-01), as a checkbox. It works alone, with auto answer, and in CQ mode. Alone, it works those who call us, and stations sending CQ POTA that were not worked on the band in 8 hours, in either period, by auto answer's rules. Busy activators often go from one caller to the next without another CQ. So if one answers someone else, it waits in the queue and is called again after its RR73 or 73, up to 6 calls in all. In CQ mode it hears only the periods between our CQs, comes after those who answer our CQ, and gives up after 3 calls so that CQ goes on.
 
 Until 1.3.1 it did nothing unless CQ mode or auto answer was on, which was not what the operator expected. Since it now transmits by itself, it is no longer remembered: it is off at start and goes off when auto answer would.
 

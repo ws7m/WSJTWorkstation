@@ -516,6 +516,16 @@ fn pota_stations_are_worked() {
     check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Listen);
 }
 
+/// With only Auto work POTA on, one station calls us while another is in a park.
+#[test]
+#[ignore = "takes about a minute"]
+fn auto_work_pota_works_a_caller() {
+    let faults = Faults { they_are_in_parks: true, first_calls_us: true, ..Default::default() };
+    let s = Simulation::start("pota-caller", Mode::Ft4, "W9XYZ N0AA", false, true, faults);
+    s.send(Command::AutoPota(true));
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700)], Then::Listen);
+}
+
 /// The program chooses them itself, from both the even and odd periods.
 #[test]
 #[ignore = "takes about two minutes"]
