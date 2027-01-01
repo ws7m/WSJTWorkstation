@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "flex"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "guard",
  "modem",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "guard"
-version = "1.4.0"
+version = "1.4.1"
 
 [[package]]
 name = "hashbrown"
@@ -989,7 +989,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "icom"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "guard",
 ]
@@ -1297,7 +1297,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "logging"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "rusqlite",
 ]
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "modem"
-version = "1.4.0"
+version = "1.4.1"
 
 [[package]]
 name = "moxcms"
@@ -1960,7 +1960,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qso"
-version = "1.4.0"
+version = "1.4.1"
 
 [[package]]
 name = "quick-xml"
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "sound"
-version = "1.4.0"
+version = "1.4.1"
 
 [[package]]
 name = "spirv"
@@ -3125,7 +3125,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workstation"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "block2",
  "eframe",

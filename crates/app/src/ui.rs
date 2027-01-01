@@ -32,6 +32,8 @@ struct Line {
     parsed: Parsed,
     /// Cleared from the list on the right.
     cleared: bool,
+    /// The same for the list of band activity.
+    band_cleared: bool,
 }
 
 /// What was clicked in a list.
@@ -226,7 +228,7 @@ impl App {
                             ap: None,
                         };
                         let band = band_of(self.dial_hz).unwrap_or("");
-                        self.lines.push_back(Line { mine: true, start_ms, band, decode, parsed: Parsed::default(), cleared: false });
+                        self.lines.push_back(Line { mine: true, start_ms, band, decode, parsed: Parsed::default(), cleared: false, band_cleared: false });
                     }
                     self.sending = signals;
                 }
@@ -252,7 +254,7 @@ impl App {
                     let band = band_of(dial_hz).unwrap_or("");
                     for decode in list {
                         let parsed = parse(&decode.message);
-                        self.lines.push_back(Line { mine: false, start_ms, band, decode, parsed, cleared: false });
+                        self.lines.push_back(Line { mine: false, start_ms, band, decode, parsed, cleared: false, band_cleared: false });
                     }
                     while self.lines.len() > MAX_LINES {
                         self.lines.pop_front();
@@ -514,11 +516,17 @@ impl App {
     }
 
     fn band_activity(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong("Band activity");
             ui.toggle_value(&mut self.filter.cq, "CQ");
             ui.toggle_value(&mut self.filter.pota, "POTA");
-            ui.add(egui::TextEdit::singleline(&mut self.filter.text).hint_text("Calls or text, with commas").desired_width(150.0));
+            // As wide as leaves room for the buttons after it.
+            let width = (ui.available_size_before_wrap().x - 140.0).clamp(150.0, 320.0);
+            ui.add(egui::TextEdit::singleline(&mut self.filter.text).hint_text("Calls or text, with commas").desired_width(width));
+            self.filter.text.make_ascii_uppercase();
+            if ui.button("Clear").on_hover_text("Empty this list. What is typed here, and the other lists, stay.").clicked() {
+                self.lines.iter_mut().for_each(|l| l.band_cleared = true);
+            }
             if (self.filter.cq || self.filter.pota || !self.filter.text.is_empty()) && ui.button("Show all").clicked() {
                 self.filter = Filter::default();
             }
@@ -526,7 +534,7 @@ impl App {
         let shown: Vec<usize> = (0..self.lines.len())
             .filter(|i| {
                 let l = &self.lines[*i];
-                !l.mine && self.filter.shows(&l.decode.message, &l.parsed)
+                !l.mine && !l.band_cleared && self.filter.shows(&l.decode.message, &l.parsed)
             })
             .collect();
         let click = self.list(ui, "band", &shown);

@@ -105,7 +105,7 @@ database. If it is missing, the app makes it again from `log.adi`.
 - **STOP TX or Esc stops transmitting at once.** Transmitting also stops when SWR
   stays above 3 and when the band or frequency changes. After calling a station from
   the list, it stops when the contact ends or after 6 unanswered calls.
-- **Clear** empties the list on the right. Contacts in progress go on.
+- **Clear** above either list empties that list. Contacts in progress go on.
 - To send contacts to a logging program such as MacLoggerDX, enter its address in
   Settings, or your network's broadcast address.
 - A separate guard process stops the radio if the app crashes or freezes. It cannot
