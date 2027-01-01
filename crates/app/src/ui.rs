@@ -565,7 +565,7 @@ impl App {
             }
             let ready = self.link.is_ok() && valid_call(&self.settings.call) && valid_grid(&self.settings.grid);
             ui.add_enabled_ui(ready, |ui| {
-                if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX. Also calls stations sending CQ POTA that were not worked on this band in the last 8 hours.").clicked() {
+                if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX.").clicked() {
                     self.send(Command::CallCq { first: self.cq_first, tag: "" });
                 }
                 if ui.button("Call CQ POTA").on_hover_text("The same, calling CQ POTA").clicked() {
@@ -577,9 +577,14 @@ impl App {
                     self.send(Command::Resume);
                 }
                 let mut auto = self.qso.auto;
-                let tip = "Work every station calling CQ that was not worked on this band in the last 8 hours, strongest first. Skips directed calls such as CQ DX. STOP TX switches it off.";
+                let tip = "Work every station calling CQ that was not worked on this band in the last 8 hours, strongest first. Skips directed calls such as CQ DX, and CQ POTA unless Auto work POTA is on. STOP TX switches it off.";
                 if ui.checkbox(&mut auto, "Auto answer").on_hover_text(tip).changed() {
                     self.send(Command::AutoAnswer(auto));
+                }
+                let tip = "While calling CQ or with Auto answer on, also work stations calling CQ POTA that were not worked on this band in the last 8 hours. This alone does not start transmitting.";
+                if ui.checkbox(&mut self.settings.auto_pota, "Auto work POTA").on_hover_text(tip).changed() {
+                    self.save();
+                    self.configure();
                 }
             });
             ui.separator();
@@ -828,6 +833,7 @@ impl App {
             s.waterfall_height = self.settings.waterfall_height;
             s.power = self.settings.power;
             s.signals = self.settings.signals;
+            s.auto_pota = self.settings.auto_pota;
             self.settings = s;
             self.save();
             self.configure();

@@ -303,7 +303,7 @@ impl Simulation {
         let logger = UdpSocket::bind("127.0.0.1:0").unwrap();
         logger.set_nonblocking(true).unwrap();
         let log_address = logger.local_addr().unwrap().to_string();
-        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), pota_session: "48213".into(), ..Default::default() };
+        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), pota_session: "48213".into(), auto_pota: faults.they_are_in_parks, ..Default::default() };
         let controls = Controls { settings, rx_hz: 1200, tx_hz: 1700 };
         let background = receiver::start(Default::default(), controls.clone(), folder.join("log.adi"), Some(radio));
         background.send(Command::Configure(controls));

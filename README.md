@@ -50,13 +50,13 @@ database. If it is missing, the app makes it again from `log.adi`.
   that transmit in the other periods, or are busy, are called when it is possible.
 - Or press Call CQ to work everyone who answers.
   Several are worked at once, each on the frequency where it called. Others wait in a
-  queue; when nobody is left the app calls CQ again, until you stop it.
+  queue, strongest first; when nobody is left the app calls CQ again, until you stop it.
   Stay at the radio: calling CQ has no time limit.
-- While calling CQ, the app also calls stations sending `CQ POTA` that were not worked on
-  the band in the last 8 hours, strongest first, when fewer than Stations at once are being
-  worked. Stations that answer you come first. One that does not reply to 3 calls is left
-  alone for 5 minutes.
-- Call CQ POTA does the same with `CQ POTA`. Enter your park in Settings, and every
+- **Auto work POTA** adds stations sending `CQ POTA` that were not worked on the band in the
+  last 8 hours, strongest first, while the app calls CQ or Auto answer is on. Stations that
+  answer you come first. In CQ mode, one that does not reply to 3 calls is left alone for
+  5 minutes. With it off, CQ mode only works those who answer, and Auto answer skips parks.
+- Call CQ POTA is the same as Call CQ, but sends `CQ POTA`. Enter your park in Settings, and every
   contact is logged with it (`MY_SIG` and `MY_SIG_INFO`) until you clear it.
 - **To upload an activation to POTA,** enter a new whole number as the POTA session ID in
   Settings before you start. It is kept with each contact in `log.sqlite`, while a park is
@@ -69,7 +69,9 @@ database. If it is missing, the app makes it again from `log.adi`.
 - The waterfall stops while you transmit, apart from the line that starts each period.
 - **Auto answer** works every station calling CQ that was not worked on the band in the
   last 8 hours, strongest first, up to Stations at once. Stations that do not reply are
-  left alone for 5 minutes. Directed calls, such as CQ DX or CQ EU, are skipped; double-click
+  left alone for 5 minutes. It changes between even and odd periods by itself, at once when
+  nobody is left on one side, and about every 5 minutes when there are stations on both.
+  Directed calls, such as CQ DX or CQ EU, are skipped; double-click
   to answer one. STOP TX, or changing band or mode, switches it off.
 - **Stations at once** sets the most signals to send together. They share the power:
   each of two gets a quarter of what one signal would have, and each of three a ninth.

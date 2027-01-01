@@ -644,6 +644,7 @@ impl Link {
             periods.set(self.mode(), dial.0);
             let highest = highest_tx_hz(radio).map_or(MAX_HZ as u32, |h| h.min(MAX_HZ as u32)).saturating_sub(100);
             self.engine.set_signals(self.controls.settings.signals, self.controls.tx_hz, highest);
+            self.engine.set_pota(self.controls.settings.auto_pota);
             while let Ok(d) = self.decoded.try_recv() {
                 if d.mode == self.mode() {
                     let period = d.start_ms / self.period_ms();
