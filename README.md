@@ -52,8 +52,21 @@ database. If it is missing, the app makes it again from `log.adi`.
   Several are worked at once, each on the frequency where it called. Others wait in a
   queue; when nobody is left the app calls CQ again, until you stop it.
   Stay at the radio: calling CQ has no time limit.
+- While calling CQ, the app also calls stations sending `CQ POTA` that were not worked on
+  the band in the last 8 hours, strongest first, when fewer than Stations at once are being
+  worked. Stations that answer you come first. One that does not reply to 3 calls is left
+  alone for 5 minutes.
 - Call CQ POTA does the same with `CQ POTA`. Enter your park in Settings, and every
   contact is logged with it (`MY_SIG` and `MY_SIG_INFO`) until you clear it.
+- **To upload an activation to POTA,** enter a new whole number as the POTA session ID in
+  Settings before you start. It is kept with each contact in `log.sqlite`, while a park is
+  entered. Export POTA then saves that session's contacts as an ADIF file. Session IDs are
+  not in `log.adi`, so they are lost if `log.sqlite` is deleted.
+- If a tuner or amplifier keeps the radio from transmitting, the app misses that turn and
+  tries again at the next. It gives up after 10 turns, or after 3 transmissions in a row
+  are prevented. When a fault switches transmitting off, the reason stays on the screen.
+  `messages.txt`, beside the log, keeps these messages with their times.
+- The waterfall stops while you transmit, apart from the line that starts each period.
 - **Auto answer** works every station calling CQ that was not worked on the band in the
   last 8 hours, strongest first, up to Stations at once. Stations that do not reply are
   left alone for 5 minutes. Directed calls, such as CQ DX or CQ EU, are skipped; double-click

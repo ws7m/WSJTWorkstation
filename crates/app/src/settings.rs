@@ -14,6 +14,8 @@ pub struct Settings {
     pub antenna: String,
     /// The POTA park we are in, added to every contact logged; may be empty.
     pub park: String,
+    /// A whole number the operator chose for this activation; may be empty.
+    pub pota_session: String,
     pub psk_reporter: bool,
     /// Where to send log messages: a computer, or a network's broadcast
     /// address. Empty means do not send.
@@ -36,6 +38,7 @@ impl Default for Settings {
             radio_ip: String::new(),
             antenna: String::new(),
             park: String::new(),
+            pota_session: String::new(),
             psk_reporter: false,
             log_address: String::new(),
             power: 10,
@@ -78,11 +81,16 @@ impl Settings {
         fs::rename(new, file)
     }
 
+    /// The POTA session number, if one is entered.
+    pub fn session(&self) -> Option<i64> {
+        self.pota_session.parse().ok()
+    }
+
     fn text(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!(
-            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npark = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
-            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna), clean(&self.park),
+            "call = {}\ngrid = {}\nradio_ip = {}\nantenna = {}\npark = {}\npota_session = {}\npsk_reporter = {}\nlog_address = {}\npower = {}\nsignals = {}\nmode = {}\nwaterfall_height = {}\nflex_client_id = {}\n",
+            clean(&self.call), clean(&self.grid), clean(&self.radio_ip), clean(&self.antenna), clean(&self.park), clean(&self.pota_session),
             self.psk_reporter, clean(&self.log_address), self.power, self.signals, self.mode.name(), self.waterfall_height, clean(&self.flex_client_id)
         )
     }
@@ -97,6 +105,7 @@ impl Settings {
                 "radio_ip" => s.radio_ip = value.into(),
                 "antenna" => s.antenna = value.into(),
                 "park" => s.park = value.into(),
+                "pota_session" => s.pota_session = value.into(),
                 "psk_reporter" => s.psk_reporter = value == "true",
                 "log_address" => s.log_address = value.into(),
                 "power" => s.power = value.parse().unwrap_or(10).min(100),
@@ -127,6 +136,11 @@ pub fn valid_park(p: &str) -> bool {
     })
 }
 
+/// A whole number, zero or more, that the database can hold.
+pub fn valid_session(s: &str) -> bool {
+    (1..=18).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn valid_grid(g: &str) -> bool {
     let b = g.as_bytes();
     matches!(b.len(), 4 | 6)
@@ -146,6 +160,7 @@ mod tests {
             grid: "FN42ab".into(),
             antenna: "Dipole = 10 m up".into(),
             park: "US-1234".into(),
+            pota_session: "48213".into(),
             psk_reporter: true,
             log_address: "192.168.1.255".into(),
             power: 25,
@@ -163,6 +178,8 @@ mod tests {
         assert!(valid_call("K1ABC") && valid_call("VP2E/K1ABC") && !valid_call("K1 ABC") && !valid_call("ABC"));
         assert!(valid_grid("FN42") && valid_grid("FN42ab") && !valid_grid("ZZ42") && !valid_grid("FN4"));
         assert!(valid_park("US-1234") && valid_park("US-12345") && valid_park("3D2-0001"));
+        assert!(valid_session("0") && valid_session(&"9".repeat(18)));
+        assert!(["", "-1", "1.5", "12a", &"9".repeat(19)].iter().all(|s| !valid_session(s)));
         assert!(["", "US1234", "US-123", "us-1234", "US-1234,US-5678"].iter().all(|p| !valid_park(p)));
     }
 }

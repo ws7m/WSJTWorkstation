@@ -260,6 +260,26 @@ Added at the operator's request (2027-01-01), for use at the controls, like auto
 - **Directed CQs are skipped,** such as CQ DX, a continent, a state or a contest. Plain CQ and activities such as POTA and SOTA are answered (`FOR_ANYONE` in the engine).
 - **Off** at start, and after STOP TX, a lost connection, or a change of band or mode.
 
+## POTA stations in CQ mode
+
+Added at the operator's request (2027-01-01). CQ mode also calls stations sending CQ POTA, in the periods it listens to, if not worked on the band in 8 hours. It uses auto answer's rules and order, after those who answer our CQ, but gives up after 3 calls so that CQ goes on.
+
+## When the radio is not ready
+
+The operator reported that CQ mode stopped partway through (2027-01-01). The radio had refused to transmit, and the app then switched transmitting off for good. The messages recorded afterward show the amplifier doing this twice (`AMP:PG-XL`, the Power Genius); before that, the radio's last reason was the tuner (`AMP:TG`).
+
+- **Now:** it misses the turn and tries again, for at most 10 turns in a row, or 3 transmissions that were prevented or cut short.
+- **Still stops at once:** high SWR, and the radio stopping for any other reason, since someone may have stopped it there.
+- **Scheduling was checked too:** 20,000 random CQ sessions through the engine never stalled.
+
+## POTA sessions
+
+Added at the operator's request (2027-01-01).
+
+- The operator enters a whole number for each activation. It goes in the `pota_session` field of `log.sqlite`, only while a park is entered. A database from version 1.1.0 gets the field when first opened.
+- Export POTA writes that session's ADIF records to a file the operator chooses, never over our own log. It works without a radio.
+- **To do:** a save window for Windows and Linux.
+
 ## Decisions (2026-12-31)
 
 1. Icom radios: IC-7300 and the new IC-7110.

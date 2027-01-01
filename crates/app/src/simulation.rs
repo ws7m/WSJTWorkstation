@@ -31,6 +31,11 @@ const DIAL_HZ: u64 = 14_080_000;
 struct Faults {
     refuses_to_transmit: bool,
     high_swr: bool,
+    /// A tuner blocks the radio for 20 s after the first transmission, and cuts
+    /// the third one short. Then an amplifier prevents the fourth.
+    tuner_blocks: bool,
+    /// The other stations call CQ POTA, not plain CQ.
+    they_are_in_parks: bool,
 }
 
 #[derive(Default)]
@@ -56,6 +61,8 @@ struct Simulation {
     logger: UdpSocket,
     /// The most signals we have sent at once.
     most: std::cell::Cell<usize>,
+    /// Whether we are sending, and waterfall rows since we last stopped.
+    rows: std::cell::Cell<(bool, usize)>,
 }
 
 /// Another station on the air.
@@ -87,7 +94,9 @@ fn serve(stream: TcpStream, shared: &Shared, faults: Faults) {
             _ => String::new(),
         };
         say(&mut out, &format!("R{n}|0|{reply}"));
+        let prevented = faults.tuner_blocks && command == "xmit 1" && shared.keying.lock().unwrap().len() == 6;
         let status = match command {
+            "xmit 1" if prevented => "interlock state=READY reason=AMP:PG-XL",
             "sub client all" => "client 0x00000001 connected client_id=AAAA-1111 program=Simulated",
             "sub slice all" => "slice 0 in_use=1 RF_frequency=14.080000 mode=DIGU dax=1 tx=1 client_handle=0x00000001 index_letter=A",
             "sub tx all" | "client bind client_id=AAAA-1111" => "transmit rfpower=10 dax=0 lo=0 hi=3000",
@@ -111,7 +120,29 @@ fn serve(stream: TcpStream, shared: &Shared, faults: Faults) {
         if let Some(on) = command.strip_prefix("xmit ") {
             let on = on == "1";
             if shared.keyed.swap(on, SeqCst) != on {
-                shared.keying.lock().unwrap().push((on, now_ms()));
+                let count = {
+                    let mut keying = shared.keying.lock().unwrap();
+                    keying.push((on, now_ms()));
+                    keying.len()
+                };
+                let blocked = "S0|interlock state=NOT_READY reason=AMP:TG";
+                let mut out = out.try_clone().unwrap();
+                match count {
+                    2 if faults.tuner_blocks => {
+                        say(&mut out, blocked);
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(20));
+                            say(&mut out, "S0|interlock state=READY reason=AMP:TG");
+                        });
+                    }
+                    5 if faults.tuner_blocks => {
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(2));
+                            say(&mut out, blocked);
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -133,7 +164,7 @@ fn air(udp: &UdpSocket, shared: &Shared, faults: Faults, mode: Mode, folder: Pat
             let mut engine = Engine::new(period_ms);
             engine.configure(call, "EN37", period_ms);
             if calls_cq {
-                engine.call_cq(first, "", now_ms()).unwrap();
+                engine.call_cq(first, if faults.they_are_in_parks { "POTA" } else { "" }, now_ms()).unwrap();
             }
             Station { call: call.into(), engine, signal: None, tone_hz, considered: 0, worked: false }
         })
@@ -272,11 +303,11 @@ impl Simulation {
         let logger = UdpSocket::bind("127.0.0.1:0").unwrap();
         logger.set_nonblocking(true).unwrap();
         let log_address = logger.local_addr().unwrap().to_string();
-        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), ..Default::default() };
+        let settings = Settings { call: "K1ABC".into(), grid: "FN42ab".into(), mode, log_address, park: "US-1234".into(), pota_session: "48213".into(), ..Default::default() };
         let controls = Controls { settings, rx_hz: 1200, tx_hz: 1700 };
         let background = receiver::start(Default::default(), controls.clone(), folder.join("log.adi"), Some(radio));
         background.send(Command::Configure(controls));
-        Simulation { shared, background: Some(background), folder, mode, logger, most: Default::default() }
+        Simulation { shared, background: Some(background), folder, mode, logger, most: Default::default(), rows: Default::default() }
     }
 
     fn send(&self, c: Command) {
@@ -306,6 +337,15 @@ impl Simulation {
         let events = &self.background.as_ref().unwrap().events;
         while let Ok(e) = events.recv_timeout(end.saturating_duration_since(Instant::now())) {
             let s = now_ms() as f64 / 1000.0 % 60.0;
+            match &e {
+                Event::Sending(list) => self.rows.set((!list.is_empty(), 0)),
+                Event::Row(_) => {
+                    let (sending, rows) = self.rows.get();
+                    assert!(!sending, "the waterfall moved while sending");
+                    self.rows.set((false, rows + 1));
+                }
+                _ => {}
+            }
             match &e {
                 Event::Problem(p) | Event::Disconnected { why: p } => println!("{s:6.2} [{what}] {p}"),
                 Event::Sending(list) if !list.is_empty() => {
@@ -402,6 +442,8 @@ fn check_contacts(s: &Simulation, calls: &[(&str, u64)], then: Then) {
     };
     assert_eq!(in_order(database.since(long_ago).unwrap()), in_order(ours.clone()), "the same in both logs");
     assert_eq!(database.worked_since("20m", long_ago).unwrap().len(), calls.len());
+    let session: Vec<Qso> = database.pota_session(48213).unwrap().into_iter().map(|c| c.0).collect();
+    assert_eq!(in_order(session), in_order(ours.clone()), "logged with the POTA session");
     let theirs = s.shared.their_log.lock().unwrap();
     assert_eq!((ours.len(), theirs.len()), (calls.len(), calls.len()));
     let (logged, adif) = s.sent_to_logger();
@@ -443,6 +485,16 @@ fn three_stations_answer_cq() {
     s.send(Command::CallCq { first: true, tag: "" });
     check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700), ("G4ABC", 1900)], Then::Cq("CQ K1ABC FN42"));
     assert_eq!(s.most.get(), 3, "signals at once");
+}
+
+/// Nobody answers our CQ, but two stations call CQ POTA.
+#[test]
+#[ignore = "takes about two minutes"]
+fn cq_mode_works_pota_stations() {
+    let faults = Faults { they_are_in_parks: true, ..Default::default() };
+    let s = Simulation::start("parks", Mode::Ft8, "W9XYZ N0AA", false, true, faults);
+    s.send(Command::CallCq { first: false, tag: "" });
+    check_contacts(&s, &[("W9XYZ", 1200), ("N0AA", 700)], Then::Cq("CQ K1ABC FN42"));
 }
 
 /// The program chooses them itself, from both the even and odd periods.
@@ -524,6 +576,7 @@ fn stops_on_high_swr() {
     let s = Simulation::start("swr", Mode::Ft4, "W9XYZ", false, false, Faults { high_swr: true, ..Default::default() });
     s.send(Command::CallCq { first: true, tag: "" });
     s.wait_problem(20, "SWR is 5.0");
+    s.wait(2, "the reason", |e| matches!(e, Event::TransmitOff(why) if why.contains("SWR")).then_some(()));
     thread::sleep(Duration::from_secs(16)); // must not try again
     s.check_keying();
     assert_eq!(s.shared.keying.lock().unwrap().len(), 2);
@@ -545,6 +598,26 @@ fn stops_when_the_radio_will_not_transmit() {
     s.send(Command::Tune(7_047_500));
     thread::sleep(Duration::from_secs(16));
     assert_eq!(s.shared.keying.lock().unwrap().len(), 2);
+}
+
+/// CQ goes on after the tuner held the radio back for a while.
+#[test]
+#[ignore = "takes about a minute"]
+fn goes_on_after_the_tuner_blocks() {
+    let s = Simulation::start("tuner", Mode::Ft4, "W9XYZ", false, false, Faults { tuner_blocks: true, ..Default::default() });
+    let cq = |e| matches!(e, Event::Sending(l) if l.first().is_some_and(|m| m.text == "CQ K1ABC FN42")).then_some(());
+    s.send(Command::CallCq { first: true, tag: "" });
+    s.wait(20, "first CQ", cq);
+    s.wait_problem(25, "Missed a turn: the radio is not ready (AMP:TG)");
+    s.wait(40, "CQ again", cq);
+    s.wait(20, "third CQ", cq);
+    s.wait_problem(5, "stopped transmitting (AMP:TG). Trying again");
+    s.wait(20, "CQ after being cut short", cq);
+    s.wait_problem(5, "did not transmit (AMP:PG-XL, READY). Trying again");
+    s.wait(20, "CQ after the amplifier", cq);
+    thread::sleep(Duration::from_secs(6));
+    let notes = fs::read_to_string(s.folder.join("messages.txt")).unwrap();
+    assert!(notes.contains("Missed a turn") && !notes.contains("switched off"), "{notes}");
 }
 
 /// Tells a copy of this test program which simulated radio to use.

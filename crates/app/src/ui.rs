@@ -1,17 +1,19 @@
 //! The main window.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use modem::{Decode, Mode};
-use logging::Qso;
+use logging::{Database, Logbook, Qso, adif_file};
 use qso::{Filter, Heard, MAX_SIGNALS, Parsed, Signal, Status, is_to, parse, describe_path};
 
 use crate::bands::{BANDS, band_of, usual_freq};
 use crate::receiver::{self, Background, Command, Controls, Event, now_ms};
-use crate::settings::{self, Settings, valid_call, valid_grid, valid_park};
+use crate::save_dialog::SaveDialog;
+use crate::settings::{self, Settings, valid_call, valid_grid, valid_park, valid_session};
 use crate::spectrum::{BINS, MAX_HZ};
 
 /// Waterfall rows kept: about 40 seconds.
@@ -71,8 +73,12 @@ pub struct App {
     radio_mode: String,
     link: Result<String, String>,
     notice: Option<(String, Instant)>,
+    /// The fault that switched transmitting off, until it is used again.
+    fault: Option<String>,
     /// Typical time offset in the last full period.
     time_offset: Option<f32>,
+    /// Asking where to save the contacts of this POTA session.
+    export: Option<(i64, SaveDialog)>,
     screenshot: Option<(f32, PathBuf)>,
     opened: Instant,
 }
@@ -110,7 +116,9 @@ impl App {
             radio_mode: String::new(),
             link: Err("connecting".into()),
             notice: None,
+            fault: None,
             time_offset: None,
+            export: None,
             screenshot,
             opened: Instant::now(),
         };
@@ -150,6 +158,15 @@ impl App {
     }
 
     fn read_events(&mut self) {
+        // Every period gets its line, also while transmitting pauses the picture.
+        let period = now_ms() / u64::from(self.settings.mode.period_ms());
+        if period != self.last_period {
+            self.last_period = period;
+            if self.period_marks.front() != Some(&self.row_count) {
+                self.period_marks.push_front(self.row_count);
+                self.period_marks.truncate(20);
+            }
+        }
         let events: Vec<Event> = self.background.iter().flat_map(|b| b.events.try_iter()).collect();
         for event in events {
             match event {
@@ -158,7 +175,16 @@ impl App {
                     self.link = Err(why);
                     self.power = None;
                 }
-                Event::Qso(status) => self.qso = status,
+                Event::Qso(status) => {
+                    if status.enabled {
+                        self.fault = None;
+                    }
+                    self.qso = status;
+                }
+                Event::TransmitOff(why) => {
+                    let s = now_ms() / 1000;
+                    self.fault = Some(format!("Transmitting stopped at {:02}:{:02} UTC: {why}", s / 3600 % 24, s / 60 % 60));
+                }
                 Event::Sending(signals) => {
                     (self.watts, self.swr) = (0.0, 1.0);
                     for signal in &signals {
@@ -189,12 +215,6 @@ impl App {
                 }
                 Event::Dial { hz, radio_mode } => (self.dial_hz, self.radio_mode) = (hz, radio_mode),
                 Event::Row(row) => {
-                    let period = now_ms() / u64::from(self.settings.mode.period_ms());
-                    if period != self.last_period {
-                        self.last_period = period;
-                        self.period_marks.push_front(self.row_count);
-                        self.period_marks.truncate(20);
-                    }
                     self.row_count += 1;
                     self.rows.push_front(row);
                     self.rows.truncate(ROWS);
@@ -269,7 +289,13 @@ impl App {
             let period = u64::from(self.settings.mode.period_ms());
             let into = (now % period) as f32;
             ui.add(egui::ProgressBar::new(into / period as f32).desired_width(110.0).text(format!("{:.0} s", (into / 1000.0).floor())));
+            let even = (now / period).is_multiple_of(2);
+            ui.label(RichText::new(if even { "Even" } else { "Odd " }).monospace().size(16.0)).on_hover_text("The current period. Call CQ uses the even or the odd ones, as chosen below.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let export = ui.add_enabled(self.export.is_none(), egui::Button::new("Export POTA"));
+                if export.on_hover_text("Save the contacts of the POTA session in Settings as an ADIF file, to upload to POTA").clicked() {
+                    self.ask_export();
+                }
                 if ui.button("Settings").clicked() && self.editing.is_none() {
                     self.editing = Some(self.settings.clone());
                 }
@@ -281,6 +307,47 @@ impl App {
         });
     }
 
+    fn pota_contacts(&self, session: i64) -> io::Result<Vec<(Qso, String)>> {
+        let (database, _) = Database::open(&self.log_file.with_extension("sqlite"), &Logbook::new(self.log_file.clone()))?;
+        database.pota_session(session)
+    }
+
+    /// Ask where to save the contacts of the POTA session in Settings.
+    fn ask_export(&mut self) {
+        let Some(session) = self.settings.session() else {
+            return self.notify("Enter the POTA session ID in Settings first".into());
+        };
+        let contacts = match self.pota_contacts(session) {
+            Ok(c) => c,
+            Err(e) => return self.notify(format!("Cannot read the log database: {e}")),
+        };
+        let Some((first, _)) = contacts.first() else {
+            return self.notify(format!("No contacts are logged with POTA session ID {session}"));
+        };
+        let name = format!("{}{}-{}.adi", first.my_call, first.my_park, first.start.date()).replace('/', "-");
+        let title = format!("Export {} of POTA session {session}", count(contacts.len()));
+        match SaveDialog::open(&title, &name, "adi") {
+            Ok(dialog) => self.export = Some((session, dialog)),
+            Err(e) => self.notify(format!("Cannot export: {e}")),
+        }
+    }
+
+    /// Write the file once the operator has chosen where.
+    fn finish_export(&mut self) {
+        let Some((session, file)) = self.export.as_ref().and_then(|(s, d)| Some((*s, d.answer()?))) else { return };
+        self.export = None;
+        let Some(file) = file else { return }; // cancelled
+        // Read again, for contacts made while the dialog was open.
+        let result = self.pota_contacts(session).and_then(|contacts| {
+            export(&contacts, &file, &self.log_file)?;
+            Ok(contacts.len())
+        });
+        self.notify(match result {
+            Ok(n) => format!("Exported {} of POTA session {session} to {}", count(n), file.display()),
+            Err(e) => format!("NOT exported: {e}"),
+        });
+    }
+
     /// The most useful message right now, if any.
     fn warning(&self) -> Option<(Color32, String)> {
         if let Err(why) = &self.link {
@@ -288,6 +355,9 @@ impl App {
         }
         if let Some((text, _)) = self.notice.as_ref().filter(|n| n.1.elapsed() < Duration::from_secs(15)) {
             return Some((AMBER, text.clone()));
+        }
+        if let Some(fault) = &self.fault {
+            return Some((RED, format!("{fault}. Press Resume or Call CQ to go on.")));
         }
         if !matches!(self.radio_mode.as_str(), "" | "DIGU") {
             return Some((AMBER, format!("The radio is in {}. Choose a band to switch it to DIGU.", self.radio_mode)));
@@ -495,7 +565,7 @@ impl App {
             }
             let ready = self.link.is_ok() && valid_call(&self.settings.call) && valid_grid(&self.settings.grid);
             ui.add_enabled_ui(ready, |ui| {
-                if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX").clicked() {
+                if ui.button("Call CQ").on_hover_text("Call CQ and work everyone who answers, until you press STOP TX. Also calls stations sending CQ POTA that were not worked on this band in the last 8 hours.").clicked() {
                     self.send(Command::CallCq { first: self.cq_first, tag: "" });
                 }
                 if ui.button("Call CQ POTA").on_hover_text("The same, calling CQ POTA").clicked() {
@@ -596,7 +666,8 @@ impl App {
                 ui.weak(format!("Sending to {}", self.settings.log_address));
             }
             if !self.settings.park.is_empty() {
-                ui.colored_label(AMBER, format!("POTA {}", self.settings.park)).on_hover_text("Contacts are logged from this park. Clear it in Settings when you leave.");
+                let session = self.settings.session().map_or("no session ID".into(), |s| format!("session {s}"));
+                ui.colored_label(AMBER, format!("POTA {}, {session}", self.settings.park)).on_hover_text("Contacts are logged from this park. Clear it in Settings when you leave.");
             }
         });
         let mut resend = None;
@@ -705,6 +776,9 @@ impl App {
                 ui.label("POTA park");
                 ui.add(egui::TextEdit::singleline(&mut s.park).hint_text("Like US-1234. Blank if not in a park"));
                 ui.end_row();
+                ui.label("POTA session ID");
+                ui.add(egui::TextEdit::singleline(&mut s.pota_session).hint_text("A new number for each activation"));
+                ui.end_row();
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -719,6 +793,7 @@ impl App {
             ui.label(RichText::new("This publishes your callsign, grid, antenna and the stations you hear on pskreporter.info.").weak());
             s.call = s.call.trim().to_uppercase();
             s.park = s.park.trim().to_uppercase();
+            s.pota_session = s.pota_session.trim().to_string();
             s.radio_ip = s.radio_ip.trim().to_string();
             s.grid = s.grid.trim().chars().enumerate().map(|(i, c)| if i < 4 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
             let problem = if !s.call.is_empty() && !valid_call(&s.call) {
@@ -727,6 +802,8 @@ impl App {
                 Some("Check the grid. Example: FN42 or FN42ab.")
             } else if !s.park.is_empty() && !valid_park(&s.park) {
                 Some("Check the POTA park. Example: US-1234.")
+            } else if !s.pota_session.is_empty() && !valid_session(&s.pota_session) {
+                Some("Check the POTA session ID. It is a whole number, such as 48213.")
             } else if !s.radio_ip.is_empty() && s.radio_ip.parse::<std::net::IpAddr>().is_err() {
                 Some("Check the radio address. Example: 192.168.1.50.")
             } else if !s.log_address.is_empty()
@@ -783,6 +860,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.read_events();
+        self.finish_export();
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.send(Command::Stop);
         }
@@ -822,6 +900,19 @@ impl eframe::App for App {
     }
 }
 
+fn count(contacts: usize) -> String {
+    format!("{contacts} contact{}", if contacts == 1 { "" } else { "s" })
+}
+
+/// Write these contacts as an ADIF file, but never over our own log.
+fn export(contacts: &[(Qso, String)], file: &Path, log_file: &Path) -> io::Result<()> {
+    let real = |p: &Path| p.canonicalize().ok();
+    if [log_file.to_path_buf(), log_file.with_extension("sqlite")].iter().any(|ours| real(ours).is_some_and(|p| Some(p) == real(file))) {
+        return Err(io::Error::other("that is the program's own log. Choose another name"));
+    }
+    std::fs::write(file, adif_file(contacts.iter().map(|c| c.1.as_str())))
+}
+
 fn heard(d: &Decode) -> Heard {
     Heard { message: d.message.clone(), snr_db: d.snr_db, freq_hz: d.freq_hz, doubtful: d.low_confidence }
 }
@@ -834,4 +925,41 @@ fn heat(v: f32) -> Color32 {
     let i = (v as usize).min(STOPS.len() - 2);
     let mix = |c: usize| (STOPS[i][c] + (STOPS[i + 1][c] - STOPS[i][c]) * (v - i as f32)) as u8;
     Color32::from_rgb(mix(0), mix(1), mix(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logging::Utc;
+
+    #[test]
+    fn exports_but_never_over_the_log() {
+        let folder = std::env::temp_dir().join(format!("export-test-{}", std::process::id()));
+        let (log, file) = (folder.join("log.adi"), folder.join("K1ABCUS-1234.adi"));
+        let q = Qso {
+            call: "W9XYZ".into(),
+            grid: "EN37".into(),
+            mode: "FT8".into(),
+            report_sent: "-11".into(),
+            report_received: "+02".into(),
+            start: Utc::from_unix_ms(1_798_675_200_000),
+            end: Utc::from_unix_ms(1_798_675_260_000),
+            freq_hz: 14_075_234,
+            band: "20m".into(),
+            my_call: "K1ABC".into(),
+            my_grid: "FN42".into(),
+            tx_power: String::new(),
+            comment: String::new(),
+            my_park: "US-1234".into(),
+        };
+        Logbook::new(log.clone()).add(&q).unwrap();
+        let before = std::fs::read(&log).unwrap();
+        let contacts = [(q.clone(), q.to_adif()), (q.clone(), q.to_adif())];
+        export(&contacts, &file, &log).unwrap();
+        assert_eq!(Logbook::new(file).contacts().unwrap(), contacts);
+        assert!(export(&contacts, &log, &log).is_err());
+        assert!(export(&contacts, &folder.join("./log.adi"), &log).is_err());
+        assert_eq!(std::fs::read(&log).unwrap(), before, "the log is untouched");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

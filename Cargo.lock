@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "flex"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "modem",
  "socket2",
@@ -1285,7 +1285,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "logging"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rusqlite",
 ]
@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "modem"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "moxcms"
@@ -1948,7 +1948,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qso"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "quick-xml"
@@ -3109,13 +3109,16 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workstation"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
+ "block2",
  "eframe",
  "flex",
  "image",
  "logging",
  "modem",
+ "objc2 0.5.3",
+ "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
  "qso",
  "rustfft",

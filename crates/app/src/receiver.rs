@@ -3,9 +3,11 @@
 //! the screen may stop updating while its window is hidden.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io, thread};
 
@@ -25,6 +27,16 @@ use crate::transmit::{self, Sending};
 const MAX_SWR: f32 = 3.0;
 /// How long to wait for the decoder's last pass before transmitting.
 const DECODE_WAIT_MS: u64 = 900;
+
+/// The radio takes a moment to send receive audio again after transmitting.
+const SETTLE_MS: u64 = 250;
+
+/// Turns to wait, one after another, for a radio that is not ready.
+const MAX_WAITS: u32 = 10;
+/// Transmissions in a row that a tuner or amplifier may prevent.
+const MAX_BLOCKED: u32 = 3;
+/// Time for the radio to report why it stopped transmitting.
+const REASON_WAIT: Duration = Duration::from_millis(300);
 
 /// Stations worked on the band this recently need not be worked again.
 const WORKED_MS: u64 = 8 * 3_600_000;
@@ -80,6 +92,8 @@ pub enum Event {
     /// The Flex gave us an ID to use next time.
     FlexClient(String),
     Problem(String),
+    /// A fault switched transmitting off, and why. It is also sent as a problem.
+    TransmitOff(String),
     Spotted(usize),
     Qso(Status),
     /// A transmission of these signals started, or ended if there are none.
@@ -110,12 +124,56 @@ struct Decoded {
 
 /// Sends events and wakes the screen.
 #[derive(Clone)]
-struct Out(Sender<Event>, eframe::egui::Context);
+struct Out(Sender<Event>, eframe::egui::Context, Arc<Mutex<Messages>>);
 
 impl Out {
     fn send(&self, e: Event) {
+        match &e {
+            Event::Problem(text) => self.note(text),
+            Event::TransmitOff(why) => self.note(&format!("Transmitting was switched off: {why}")),
+            Event::Disconnected { why } => self.note(&format!("No radio: {why}")),
+            Event::Connected { radio } => self.note(&format!("Connected: {radio}")),
+            _ => {}
+        }
         let _ = self.0.send(e); // fails only while the program is closing
         self.1.request_repaint();
+    }
+}
+
+impl Out {
+    fn note(&self, text: &str) {
+        if let Ok(mut m) = self.2.lock() {
+            m.add(text);
+        }
+    }
+}
+
+/// A file of what we told the operator and when, to look into problems later.
+struct Messages {
+    file: PathBuf,
+    last: String,
+}
+
+impl Messages {
+    fn new(file: PathBuf) -> Messages {
+        if fs::metadata(&file).is_ok_and(|m| m.len() > 1_000_000) {
+            let _ = fs::rename(&file, file.with_extension("old.txt"));
+        }
+        Messages { file, last: String::new() }
+    }
+
+    fn add(&mut self, text: &str) {
+        if text == self.last {
+            return; // such as while looking for a radio
+        }
+        self.last = text.into();
+        let now = Utc::from_unix_ms(now_ms() as i64);
+        let (d, t) = (now.date(), now.time());
+        let line = format!("{}-{}-{} {}:{}:{} {text}\n", &d[..4], &d[4..6], &d[6..], &t[..2], &t[2..4], &t[4..]);
+        // Only a help for later, so a failure must not disturb anything.
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&self.file) {
+            let _ = f.write_all(line.as_bytes());
+        }
     }
 }
 
@@ -166,7 +224,8 @@ pub fn start(
     let (event_tx, events) = mpsc::channel();
     let (jobs, job_rx) = mpsc::channel();
     let (decoded_tx, decoded) = mpsc::channel();
-    let out = Out(event_tx, ctx);
+    let messages = Messages::new(log_file.with_file_name("messages.txt"));
+    let out = Out(event_tx, ctx, Arc::new(Mutex::new(messages)));
     let decode_out = out.clone();
     let work = work_folder(&log_file);
     let encoder_work = work.join("encoder");
@@ -208,6 +267,11 @@ pub fn start(
             encoder_work,
             tx_stream: None,
             sending: None,
+            hearing_from: 0,
+            waits: 0,
+            blocked: 0,
+            quiet_since: None,
+            old_reason: String::new(),
             considered: 0,
             final_pass: 0,
             watts: 0.0,
@@ -219,6 +283,9 @@ pub fn start(
         link.update_log();
         // Returns Ok only when the screen has closed.
         while let Err(e) = link.run() {
+            if link.engine.enabled() {
+                link.out.send(Event::TransmitOff(format!("lost the radio: {e}")));
+            }
             link.engine.stop();
             link.show_status();
             link.out.send(Event::Disconnected { why: e.to_string() });
@@ -250,8 +317,8 @@ struct Link {
     logbook: Logbook,
     /// The same contacts, for finding recent ones. None if it cannot be used.
     database: Option<Database>,
-    /// Contacts that could not be added to the database yet.
-    unsaved: Vec<Qso>,
+    /// Contacts that could not be added to the database yet, with their POTA sessions.
+    unsaved: Vec<(Qso, Option<i64>)>,
     /// Last list of contacts sent to the screen, and when to look again.
     listed: Vec<Qso>,
     list_again: Instant,
@@ -265,6 +332,16 @@ struct Link {
     encoder_work: PathBuf,
     tx_stream: Option<u32>,
     sending: Option<Sending>,
+    /// Audio from before this time is from while we transmitted.
+    hearing_from: u64,
+    /// Turns in a row missed because the radio was not ready.
+    waits: u32,
+    /// Transmissions in a row that the tuner or amplifier prevented.
+    blocked: u32,
+    /// Since when the radio has not been transmitting though it should.
+    quiet_since: Option<Instant>,
+    /// The reason the radio gave for not transmitting, before this transmission.
+    old_reason: String,
     /// Period for which we have already decided what to send.
     considered: u64,
     /// Latest period whose decoding is complete.
@@ -388,7 +465,8 @@ impl Link {
             my_park: s.park.clone(),
         };
         let saved = self.logbook.add(&q);
-        self.unsaved.push(q.clone());
+        let session = s.session().filter(|_| !s.park.is_empty());
+        self.unsaved.push((q.clone(), session));
         // Before sending, so that a failure to send is what stays on the screen.
         self.out.send(Event::Logged(Box::new(q.clone())));
         self.update_log();
@@ -403,7 +481,7 @@ impl Link {
         self.list_again = Instant::now() + Duration::from_secs(30);
         let Some(db) = &self.database else { return };
         let mut problem = None;
-        self.unsaved.retain(|q| match db.add(q) {
+        self.unsaved.retain(|(q, session)| match db.add(q, *session) {
             Ok(()) => false,
             Err(e) => {
                 problem = Some(format!("{} is not in the log database yet: {e}", q.call));
@@ -428,7 +506,7 @@ impl Link {
         let band = band_of(self.dial_hz).unwrap_or("");
         let db = self.database.as_ref().ok_or_else(|| io::Error::other("it could not be opened"))?;
         let mut worked = db.worked_since(band, recently())?;
-        worked.extend(self.unsaved.iter().filter(|q| q.band == band).map(|q| q.call.clone()));
+        worked.extend(self.unsaved.iter().filter(|(q, _)| q.band == band).map(|(q, _)| q.call.clone()));
         Ok(worked)
     }
 
@@ -589,8 +667,13 @@ impl Link {
                 };
                 last_audio = Instant::now();
                 let samples = halver.process(&samples);
-                for row in spectrum.push(&samples) {
-                    self.out.send(Event::Row(row));
+                // The waterfall waits while we transmit, when there is nothing to see.
+                if self.sending.is_some() || arrived < self.hearing_from {
+                    spectrum.pause();
+                } else {
+                    for row in spectrum.push(&samples) {
+                        self.out.send(Event::Row(row));
+                    }
                 }
                 if self.sending.is_some() {
                     periods.skip();
@@ -636,6 +719,7 @@ impl Link {
         if self.sending.take().is_some() || radio.keyed() {
             radio.set_transmit(false)?;
             self.high_swr = None;
+            self.hearing_from = now_ms() + SETTLE_MS;
             self.out.send(Event::Sending(Vec::new()));
         }
         Ok(())
@@ -645,7 +729,20 @@ impl Link {
     fn abort(&mut self, radio: &mut Radio, why: String) -> io::Result<()> {
         self.engine.stop();
         self.end_transmission(radio)?;
-        self.out.send(Event::Problem(why));
+        self.out.send(Event::Problem(why.clone()));
+        self.out.send(Event::TransmitOff(why));
+        Ok(())
+    }
+
+    /// A tuner or amplifier prevented this transmission, which often passes.
+    /// Try again at our next turn, but not for ever.
+    fn blocked(&mut self, radio: &mut Radio, why: String) -> io::Result<()> {
+        self.blocked += 1;
+        if self.blocked >= MAX_BLOCKED {
+            return self.abort(radio, format!("{why}, {MAX_BLOCKED} times in a row"));
+        }
+        self.end_transmission(radio)?;
+        self.out.send(Event::Problem(format!("{why}. Trying again at the next turn")));
         Ok(())
     }
 
@@ -672,19 +769,36 @@ impl Link {
         if !self.engine.is_our_period(period) || self.considered == period {
             return Ok(());
         }
+        let not_ready = not_ready(radio);
         if into > self.period_ms() / 5 {
             self.considered = period; // too late to be decoded; wait for our next turn
+            if let Some(why) = not_ready {
+                self.waits += 1;
+                if self.waits >= MAX_WAITS {
+                    return self.abort(radio, format!("Not transmitting: {why}, for {MAX_WAITS} turns"));
+                }
+                self.out.send(Event::Problem(format!("Missed a turn: {why}. Trying again at the next one")));
+            }
             return Ok(());
         }
         let known = self.engine.answered(period - 1) || self.final_pass >= period - 1;
         if !known && into < DECODE_WAIT_MS {
             return Ok(());
         }
+        if not_ready.is_some() {
+            return Ok(()); // it may be ready in a moment
+        }
         self.considered = period;
-        if self.engine.auto() {
+        self.waits = 0;
+        if self.engine.chooses() {
             match self.worked() {
-                Ok(calls) => self.engine.set_worked(calls),
+                Ok(calls) => self.engine.set_worked(Some(calls)),
+                Err(e) if !self.engine.auto() => {
+                    self.engine.set_worked(None);
+                    self.out.send(Event::Problem(format!("Not calling POTA stations. Cannot read the log database: {e}")));
+                }
                 Err(e) => {
+                    self.engine.set_worked(None);
                     // Without this it would work the same stations again and again.
                     let events = self.engine.set_auto(false, now).unwrap_or_default();
                     self.handle(events);
@@ -738,9 +852,8 @@ impl Link {
         if !s.is_on("tx") {
             return refuse("another slice is selected for transmitting");
         }
-        let lock = &radio.state.interlock;
-        if !matches!(lock.get("state").map_or("", String::as_str), "READY" | "RECEIVE") {
-            return refuse(&format!("the radio is not ready ({})", lock.get("reason").map_or("no reason given", String::as_str)));
+        if let Some(why) = not_ready(radio) {
+            return refuse(&why);
         }
         let mode = self.mode();
         if let Some(highest) = highest_tx_hz(radio)
@@ -768,7 +881,8 @@ impl Link {
         let signal = transmit::combine(parts);
 
         let socket = radio.audio_socket()?;
-        (self.watts, self.swr, self.high_swr) = (0.0, 1.0, None);
+        (self.watts, self.swr, self.high_swr, self.quiet_since) = (0.0, 1.0, None, None);
+        self.old_reason = radio.state.interlock.get("reason").cloned().unwrap_or_default();
         radio.set_transmit(true)?;
         let wait = (period_start + transmit::start_delay_ms(mode)) as i64 - now_ms() as i64;
         self.out.send(Event::Sending(signals));
@@ -781,16 +895,29 @@ impl Link {
         let Some(tx) = &mut self.sending else { return Ok(()) };
         let state = radio.state.interlock.get("state").map_or("", String::as_str);
         tx.confirmed |= state == "TRANSMITTING";
+        // Such as "AMP:TG" for a tuner or "AMP:PG-XL" for an amplifier. The radio
+        // may already be ready again when it says so.
+        let reason = radio.state.interlock.get("reason").map_or("", String::as_str);
+        let amplifier = reason.starts_with("AMP:");
         if !self.engine.enabled() {
             return self.end_transmission(radio); // the operator pressed stop
         }
         if !tx.confirmed && tx.began.elapsed() > Duration::from_secs(1) {
-            let reason = radio.state.interlock.get("reason").cloned().unwrap_or_default();
-            return self.abort(radio, format!("The radio did not transmit {reason}"));
+            let why = format!("The radio did not transmit ({reason}, {state})");
+            return if state == "NOT_READY" || amplifier { self.blocked(radio, why) } else { self.abort(radio, why) };
         }
         if tx.confirmed && state != "TRANSMITTING" && !tx.done() {
-            return self.abort(radio, "The radio stopped transmitting".into());
+            // The radio goes on showing an old reason, which explains nothing.
+            if state == "NOT_READY" || (amplifier && reason != self.old_reason) {
+                return self.blocked(radio, format!("The radio stopped transmitting ({reason})"));
+            }
+            // Otherwise someone may have stopped it at the radio, so stay off.
+            if self.quiet_since.get_or_insert_with(Instant::now).elapsed() > REASON_WAIT {
+                return self.abort(radio, "The radio stopped transmitting".into());
+            }
+            return Ok(());
         }
+        self.quiet_since = None;
         if Instant::now() > tx.limit {
             return self.abort(radio, "Transmission ran too long".into());
         }
@@ -803,12 +930,21 @@ impl Link {
             self.high_swr = None;
         }
         if tx.done() {
+            self.blocked = 0;
             self.end_transmission(radio)?;
             let events = self.engine.sent(now_ms());
             self.handle(events);
         }
         Ok(())
     }
+}
+
+/// Why the radio cannot transmit at the moment, if so. A tuner or amplifier can
+/// hold it back for a while.
+fn not_ready(radio: &Radio) -> Option<String> {
+    let get = |name: &str| radio.state.interlock.get(name).map_or("", String::as_str);
+    let ready = matches!(get("state"), "READY" | "RECEIVE");
+    (!ready).then(|| format!("the radio is not ready ({})", if get("reason").is_empty() { "no reason given" } else { get("reason") }))
 }
 
 /// Where the radio's transmit filter ends.

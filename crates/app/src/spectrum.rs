@@ -34,6 +34,11 @@ impl Default for Spectrum {
 }
 
 impl Spectrum {
+    /// Forget audio not yet shown, when the next audio does not follow it.
+    pub fn pause(&mut self) {
+        self.audio.clear();
+    }
+
     /// Add 12 kHz audio. Returns finished rows, in dB above the noise.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
         self.audio.extend_from_slice(samples);

@@ -3,6 +3,7 @@
 mod bands;
 mod period;
 mod receiver;
+mod save_dialog;
 mod settings;
 mod spectrum;
 mod transmit;

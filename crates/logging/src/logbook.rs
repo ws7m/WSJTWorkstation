@@ -7,6 +7,14 @@ use std::path::PathBuf;
 
 use crate::{Qso, Utc};
 
+/// What an ADIF file starts with.
+const HEADER: &str = "WSJTWorkstation log\n<adif_ver:5>3.1.0 <programid:15>WSJTWorkstation <eoh>\n";
+
+/// A whole ADIF file of these records.
+pub fn adif_file<'a>(records: impl IntoIterator<Item = &'a str>) -> String {
+    records.into_iter().fold(HEADER.to_string(), |file, r| file + r + "\n")
+}
+
 pub struct Logbook {
     file: PathBuf,
 }
@@ -24,7 +32,7 @@ impl Logbook {
         let mut f = OpenOptions::new().create(true).append(true).open(&self.file)?;
         let mut text = String::new();
         if f.metadata()?.len() == 0 {
-            text += "WSJTWorkstation log\n<adif_ver:5>3.1.0 <programid:15>WSJTWorkstation <eoh>\n";
+            text += HEADER;
         }
         text += &qso.to_adif();
         text += "\n";
@@ -132,7 +140,9 @@ mod tests {
         book.add(&q).unwrap();
         let all = book.contacts().unwrap();
         assert_eq!((all.len(), all[0].0.mode.as_str(), &all[1]), (2, "FT4", &(q.clone(), q.to_adif())));
-        assert_eq!(fs::read_to_string(&file).unwrap().matches("<eoh>").count(), 1);
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("<eoh>").count(), 1);
+        assert_eq!(adif_file(all.iter().map(|c| c.1.as_str())), text, "an export looks like the log");
         fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 

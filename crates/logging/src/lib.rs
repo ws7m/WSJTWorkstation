@@ -7,7 +7,7 @@ mod time;
 mod udp;
 
 pub use database::Database;
-pub use logbook::Logbook;
+pub use logbook::{Logbook, adif_file};
 pub use pskreporter::{PskReporter, Reporter, Spot};
 pub use time::Utc;
 pub use udp::{Broadcaster, PORT};

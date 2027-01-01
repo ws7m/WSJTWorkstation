@@ -20,10 +20,17 @@ const CREATE: &str = "
         frequency REAL NOT NULL, -- MHz
         mode      TEXT NOT NULL, -- FT8
         grid      TEXT NOT NULL,
-        adif      TEXT NOT NULL  -- the whole record, as in the ADIF file
+        adif      TEXT NOT NULL, -- the whole record, as in the ADIF file
+        pota_session INTEGER     -- the operator's number for a POTA activation, if any
     );
     CREATE INDEX contacts_by_time ON contacts (date_time);
-    PRAGMA user_version = 1;
+    PRAGMA user_version = 2;
+";
+
+/// Changes a database made by version 1.1.0.
+const ADD_POTA_SESSION: &str = "
+    ALTER TABLE contacts ADD COLUMN pota_session INTEGER;
+    PRAGMA user_version = 2;
 ";
 
 pub struct Database {
@@ -40,11 +47,11 @@ fn date_time(t: Utc) -> String {
     format!("{}-{}-{} {}:{}:{}", &d[..4], &d[4..6], &d[6..], &t[..2], &t[2..4], &t[4..])
 }
 
-fn insert(connection: &Connection, q: &Qso, adif: &str) -> rusqlite::Result<()> {
+fn insert(connection: &Connection, q: &Qso, adif: &str, pota_session: Option<i64>) -> rusqlite::Result<()> {
     let mhz = q.freq_hz as f64 / 1e6;
     connection.execute(
-        "INSERT INTO contacts (date_time, callsign, band, frequency, mode, grid, adif) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![date_time(q.start), q.call, q.band, mhz, q.mode, q.grid, adif],
+        "INSERT INTO contacts (date_time, callsign, band, frequency, mode, grid, adif, pota_session) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![date_time(q.start), q.call, q.band, mhz, q.mode, q.grid, adif, pota_session],
     )?;
     Ok(())
 }
@@ -68,19 +75,39 @@ impl Database {
                 let all = connection.transaction().map_err(error)?;
                 all.execute_batch(CREATE).map_err(error)?;
                 for (q, text) in &contacts {
-                    insert(&all, q, text).map_err(error)?;
+                    insert(&all, q, text, None).map_err(error)?;
                 }
                 all.commit().map_err(error)?;
                 copied = Some(contacts.len());
             }
-            1 => {}
+            1 => {
+                let all = connection.transaction().map_err(error)?;
+                all.execute_batch(ADD_POTA_SESSION).map_err(error)?;
+                all.commit().map_err(error)?;
+            }
+            2 => {}
             _ => return Err(io::Error::other("it was made by a newer version of this program")),
         }
         Ok((Database { connection }, copied))
     }
 
-    pub fn add(&self, q: &Qso) -> io::Result<()> {
-        insert(&self.connection, q, &q.to_adif()).map_err(error)
+    /// Add a contact, with the number of the POTA session it belongs to, if any.
+    pub fn add(&self, q: &Qso, pota_session: Option<i64>) -> io::Result<()> {
+        insert(&self.connection, q, &q.to_adif(), pota_session).map_err(error)
+    }
+
+    /// The contacts of a POTA session, oldest first, each with its ADIF record.
+    pub fn pota_session(&self, session: i64) -> io::Result<Vec<(Qso, String)>> {
+        let read = || {
+            let mut query = self.connection.prepare("SELECT adif FROM contacts WHERE pota_session = ? ORDER BY date_time, id")?;
+            let rows = query.query_map([session], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()
+        };
+        read()
+            .map_err(error)?
+            .iter()
+            .map(|text| read_adif(text.as_bytes()).pop().ok_or_else(|| io::Error::other(format!("a damaged record: {text}"))))
+            .collect()
     }
 
     /// Contacts that started at this time or later, oldest first.
@@ -136,8 +163,8 @@ mod tests {
         // The contacts in the ADIF file are copied once.
         let (db, copied) = Database::open(&file, &adi).unwrap();
         assert_eq!(copied, Some(1));
-        db.add(&new).unwrap();
-        db.add(&qso("G4ABC", "40m", 60)).unwrap();
+        db.add(&new, Some(4821)).unwrap();
+        db.add(&qso("G4ABC", "40m", 60), None).unwrap();
         drop(db);
         let (db, copied) = Database::open(&file, &adi).unwrap();
         assert_eq!(copied, None);
@@ -147,6 +174,9 @@ mod tests {
         assert_eq!(db.worked_since("20m", new.start).unwrap(), ["W9XYZ".to_string()].into());
         assert_eq!(db.worked_since("20m", old.start).unwrap().len(), 2);
         assert!(db.worked_since("20m", Utc::from_unix_ms(1_798_675_200_000 + 61 * 60_000)).unwrap().is_empty());
+
+        assert_eq!(db.pota_session(4821).unwrap(), [(new.clone(), new.to_adif())]);
+        assert!(db.pota_session(1).unwrap().is_empty());
 
         type Row = (String, String, String, f64, String, String, String);
         let row = |call: &str| -> Row {
@@ -160,6 +190,19 @@ mod tests {
         let expect = ("2026-12-31 00:00:00".into(), "N0AA".into(), "20m".into(), 14.081234, "FT4".into(), "EN37".into(), line.into());
         assert_eq!(row("N0AA"), expect, "copied from the file");
         assert_eq!(row("W9XYZ").6, new.to_adif());
+        drop(db);
+
+        // A database from version 1.1.0 gets the new field and keeps its contacts.
+        let old_db = Connection::open(&file).unwrap();
+        old_db.execute_batch("ALTER TABLE contacts DROP COLUMN pota_session; PRAGMA user_version = 1;").unwrap();
+        drop(old_db);
+        let (db, copied) = Database::open(&file, &adi).unwrap();
+        assert!(copied.is_none() && db.since(old.start).unwrap().len() == 3);
+        assert!(db.pota_session(4821).unwrap().is_empty());
+        db.add(&new, Some(7)).unwrap();
+        drop(db);
+        let (db, _) = Database::open(&file, &adi).unwrap();
+        assert_eq!(db.pota_session(7).unwrap().len(), 1);
         drop(db);
 
         // Something else with that name is left alone.
