@@ -72,10 +72,11 @@ pub fn path(from: &str, to: &str) -> Option<(f64, f64)> {
     Some((6371.009 * angle / KM_PER_MILE, x.atan2(y).to_degrees().rem_euclid(360.0)))
 }
 
-/// Distance and true direction as shown after a CQ: "[785.5 mi, 045 deg]".
+/// Distance and true direction as shown after a CQ: "  785.5 mi, 045 deg".
+/// Always the same length, so that a list of them lines up.
 pub fn describe_path(from: &str, to: &str) -> Option<String> {
     let (miles, degrees) = path(from, to)?;
-    Some(format!("[{miles:.1} mi, {:03} deg]", degrees.round() as u32 % 360))
+    Some(format!("{miles:>7.1} mi, {:03} deg", degrees.round() as u32 % 360))
 }
 
 #[cfg(test)]
@@ -106,7 +107,8 @@ mod tests {
     #[test]
     fn shows_three_digits_and_never_360() {
         let text = describe_path("FN42", "FN43").unwrap();
-        assert!(text.starts_with("[69.") && text.ends_with(" mi, 000 deg]"), "{text}");
+        assert!(text.starts_with("   69.") && text.ends_with(" mi, 000 deg"), "{text}");
+        assert_eq!(text.len(), describe_path("FN42", "OF87").unwrap().len());
         assert_eq!(describe_path("FN42ab", "FN42"), None);
         assert_eq!(describe_path("", "FN42"), None);
         // Every square gives a sensible answer, even on the far side.

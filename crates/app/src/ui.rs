@@ -636,11 +636,15 @@ impl App {
                 let doubt = if d.low_confidence { " ?" } else { "" };
                 // How far away a station calling CQ is, and in which direction.
                 let path = if l.parsed.cq { describe_path(&self.settings.grid, &l.parsed.grid) } else { None };
-                let path = path.map(|p| format!(" {p}")).unwrap_or_default();
+                // In a column: "CQ POTA KP4ABC/P FN42 ?" is the longest with a grid.
+                let message = match path {
+                    Some(p) => format!("{:<23} {p}", format!("{}{doubt}", d.message)),
+                    None => format!("{}{doubt}", d.message),
+                };
                 let text = if l.mine {
                     format!("{:06}   Tx      {:>4}  {}", d.utc, d.freq_hz, d.message)
                 } else {
-                    format!("{:06} {:>4} {:>4.1} {:>4}  {}{doubt}{path}", d.utc, d.snr_db, d.dt_s, d.freq_hz, d.message)
+                    format!("{:06} {:>4} {:>4.1} {:>4}  {message}", d.utc, d.snr_db, d.dt_s, d.freq_hz)
                 };
                 let mut text = RichText::new(text).monospace().color(color);
                 if !l.mine && working.contains(&l.parsed.from.as_str()) {
