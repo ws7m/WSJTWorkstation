@@ -652,13 +652,13 @@ impl App {
                 }
             });
             ui.separator();
-            let join = |list: Vec<&str>| list.join("  |  ");
+            let join = |list: Vec<&str>| list.join(" | ");
             let mut next = join(self.qso.contacts.iter().map(|c| c.next.as_str()).collect());
             if next.is_empty() {
                 next = self.qso.cq.clone();
             }
             let (color, text) = if !self.sending.is_empty() {
-                (RED, format!("SENDING  {}", join(self.sending.iter().map(|s| s.text.as_str()).collect())))
+                (RED, format!("SENDING {}", join(self.sending.iter().map(|s| s.text.as_str()).collect())))
             } else if self.qso.enabled && next.is_empty() && self.qso.auto {
                 (AMBER, "Listening for stations to answer".into())
             } else if self.qso.enabled && next.is_empty() && self.qso.pota {
@@ -676,7 +676,7 @@ impl App {
             } else {
                 (Color32::GRAY, "Transmit off. Double-click stations to work them".into())
             };
-            ui.add(egui::Label::new(RichText::new(text).monospace().size(15.0).color(color)).truncate());
+            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(color)).truncate());
         });
         ui.horizontal(|ui| {
             ui.label("Transmit at");
